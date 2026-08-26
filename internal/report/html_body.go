@@ -11,7 +11,7 @@ const htmlBody = `<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="data:image/x-icon;base64,{{.IconURI}}">
 <title>Corvus Report — {{.R.Hostname}}</title>
-<style>` + cssBlock + `</style>
+<style>{{.FontCSS}}` + cssBlock + `</style>
 </head>
 <body><div class="wrap">
 

@@ -1,6 +1,7 @@
 package report
 
 import (
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,6 +51,42 @@ func TestWriteHTMLSmoke(t *testing.T) {
 		`class="fcard"`,     // collapsible finding cards
 		"expand all",        // bulk controls
 		"attack.mitre.org",  // technique links
+	} {
+		if !strings.Contains(html, marker) {
+			t.Errorf("html missing marker %q", marker)
+		}
+	}
+	if strings.Contains(html, "<no value>") || strings.Contains(html, "{{") {
+		t.Error("template leak detected")
+	}
+}
+
+func TestDisplayFontEmbedded(t *testing.T) {
+	css := displayFontCSS()
+	i := strings.Index(css, "base64,")
+	if i < 0 {
+		t.Fatal("font css missing base64 payload")
+	}
+	payload := strings.TrimSuffix(css[i+len("base64,"):],
+		") format('woff2');font-display:swap}")
+	raw, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) < 4 || string(raw[:4]) != "wOF2" {
+		t.Errorf("embedded font is not woff2 magic: %q", raw[:8])
+	}
+
+	p := filepath.Join(t.TempDir(), "r.html")
+	if err := sampleReport().WriteHTML(p); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(p)
+	html := string(data)
+	for _, marker := range []string{
+		"@font-face",
+		"font-family:'Geist Pixel'",
+		"data:font/woff2;base64,",
 	} {
 		if !strings.Contains(html, marker) {
 			t.Errorf("html missing marker %q", marker)

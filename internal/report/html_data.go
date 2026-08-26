@@ -2,6 +2,7 @@ package report
 
 import (
 	"fmt"
+	"html/template"
 	"sort"
 	"strings"
 	"time"
@@ -47,6 +48,7 @@ type htmlData struct {
 	ScoreLabel string
 	Generated  string
 	IconURI    string
+	FontCSS    template.CSS // pre-built, safe to emit verbatim in <style>
 }
 
 func scoreVerdict(score int) (class, label string) {
@@ -67,6 +69,7 @@ func buildData(r *Report) *htmlData {
 		R:         r,
 		Generated: time.Now().UTC().Format("2006-01-02 15:04 UTC"),
 		IconURI:   iconDataURI,
+		FontCSS:   template.CSS(displayFontCSS()),
 	}
 	groupMap := map[string]*moduleGroup{}
 	mitreMap := map[string]int{}
