@@ -1,0 +1,24 @@
+# Corvus local revoked-certificate list
+# =====================================
+#
+# Purpose: offline revocation gating for trusted-signed binaries. When a
+# file verifies against a machine-trusted root AND its signer certificate's
+# SHA-1 thumbprint appears in this list, Corvus treats the signature as
+# revoked: the binary falls through to untrusted handling and signed-vendor
+# severity softening is skipped (stolen-cert abuse scenario).
+#
+# OFFLINE-ONLY: this file is the sole revocation source. Corvus never
+# contacts CRL distribution points or OCSP responders.
+#
+# Format: one SHA-1 certificate thumbprint per line, 40 hex characters,
+# case-insensitive. Lines starting with '#' are comments; blank lines are
+# ignored. Malformed lines are skipped silently.
+#
+# Curation: there is no public auto-feed of "certificates abused by
+# malware" — this list is manual threat intel. Populate it only from a
+# source you trust after verifying the thumbprint yourself. The list
+# ships EMPTY by design; an empty or missing file means no local
+# revocation verdicts.
+#
+# Scope note: catalog-only signatures (no embedded Authenticode) carry no
+# signer thumbprint and are out of scope v1.

@@ -1,0 +1,139 @@
+package wintrust
+
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+)
+
+// Live Windows tests: system binaries are catalog-signed, freshly
+// created files are unsigned. Skipped on non-Windows.
+func TestSystemBinariesTrusted(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("windows-only")
+	}
+	cases := []string{
+		`C:\Windows\System32\svchost.exe`,
+		`C:\Windows\System32\notepad.exe`,
+		`C:\Windows\explorer.exe`,
+	}
+	for _, p := range cases {
+		if _, err := os.Stat(p); err != nil {
+			continue
+		}
+		res := CheckFileSignature(p)
+		if !res.Signed || !res.Trusted {
+			t.Errorf("%s should be signed+trusted (catalog), got %+v", p, res)
+		} else {
+			t.Logf("[ok] %s -> %+v", p, res)
+		}
+	}
+}
+
+func TestUnsignedTempFile(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("windows-only")
+	}
+	p := filepath.Join(t.TempDir(), "fake.exe")
+	if err := os.WriteFile(p, []byte("not a real binary"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res := CheckFileSignature(p)
+	if res.Signed || res.Trusted {
+		t.Errorf("unsigned temp file must not verify, got %+v", res)
+	}
+}
+
+func TestCacheConsistency(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("windows-only")
+	}
+	p := `C:\Windows\System32\notepad.exe`
+	if _, err := os.Stat(p); err != nil {
+		t.Skip("no notepad")
+	}
+	a := CheckFileSignature(p)
+	b := CheckFileSignature(p) // second call hits cache
+	if a != b {
+		t.Errorf("cache inconsistency: %+v vs %+v", a, b)
+	}
+}
+
+// Embedded-signed binaries must yield a signer CN through the
+// CryptQueryObject path. Catalog-only binaries legitimately return ""
+// (no embedded message) — the first block documents that; the test
+// requires at least ONE embedded candidate to produce a CN.
+func TestSignerCNEmbeddedBinaries(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("windows-only")
+	}
+	// Catalog-signed on modern Windows: no embedded message -> ""
+	catalogOnly := []string{
+		`C:\Windows\System32\cmd.exe`,
+		`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`,
+	}
+	for _, p := range catalogOnly {
+		if _, err := os.Stat(p); err != nil {
+			continue
+		}
+		if cn := SignerCommonName(p); cn != "" {
+			t.Errorf("catalog-only %s should have empty CN, got %q", p, cn)
+		}
+	}
+
+	// Third-party apps carry embedded Authenticode signatures.
+	embedded := []string{
+		`C:\Program Files\Mozilla Firefox\firefox.exe`,
+		`C:\Program Files\nodejs\node.exe`,
+	}
+	found := false
+	for _, p := range embedded {
+		if _, err := os.Stat(p); err != nil {
+			continue
+		}
+		cn := SignerCommonName(p)
+		t.Logf("[ok] %s -> %q", p, cn)
+		if cn != "" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("no signer CN extracted from any embedded-signed candidate")
+	}
+}
+
+func TestSignerCNUnsigned(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("windows-only")
+	}
+	p := filepath.Join(t.TempDir(), "fake.exe")
+	if err := os.WriteFile(p, []byte("not a real binary"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if cn := SignerCommonName(p); cn != "" {
+		t.Errorf("unsigned file must have empty CN, got %q", cn)
+	}
+}
+
+// SignerThumbprint contract: catalog-only and unsigned files yield ""
+// (embedded-only by design). Real thumbprints from embedded-signed
+// binaries are verified manually per the review-fix plan.
+func TestSignerThumbprintBasics(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("windows-only")
+	}
+	catalogOnly := `C:\Windows\System32\cmd.exe`
+	if _, err := os.Stat(catalogOnly); err == nil {
+		if tp := SignerThumbprint(catalogOnly); tp != "" {
+			t.Errorf("catalog-only %s should have empty thumbprint, got %q", catalogOnly, tp)
+		}
+	}
+	p := filepath.Join(t.TempDir(), "fake.exe")
+	if err := os.WriteFile(p, []byte("not a real binary"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if tp := SignerThumbprint(p); tp != "" {
+		t.Errorf("unsigned file must have empty thumbprint, got %q", tp)
+	}
+}

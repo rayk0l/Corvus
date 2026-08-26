@@ -1,0 +1,98 @@
+package report
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/rayk0l/corvus/internal/core"
+)
+
+func sampleReport() *Report {
+	r := New("test", "windows", "TESTBOX")
+	r.RiskScore = 72
+	r.Findings = []core.Finding{
+		mk("file_scanner", core.RiskCritical, "Malicious file: x.exe", "T1204.002"),
+		mk("ports_scanner", core.RiskHigh, "Backdoor port 4444 open", "T1571"),
+		mk("process_scanner", core.RiskMedium, "Encoded PowerShell command", "T1059.001"),
+		mk("hosts_scanner", core.RiskInfo, "Ad-blocking hosts file", ""),
+	}
+	return r
+}
+
+func mk(module string, risk core.RiskLevel, title, mitre string) (f core.Finding) {
+	f = core.NewFinding(module, risk, title, "desc")
+	f.Confidence = 60
+	f.MitreID = mitre
+	return
+}
+
+func TestWriteHTMLSmoke(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "r.html")
+	if err := sampleReport().WriteHTML(p); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(data)
+
+	for _, marker := range []string{
+		"Corvus Endpoint Report",
+		`data-risk="CRITICAL"`,
+		"Backdoor port 4444 open",
+		"T1204.002",
+		`stroke-dasharray="235`, // 72/100 * 326.7 ≈ 235.2 → %.0f → 235
+		`id="q"`,
+		`class="modgroup"`,  // module accordions
+		`class="fcard"`,     // collapsible finding cards
+		"expand all",        // bulk controls
+		"attack.mitre.org",  // technique links
+	} {
+		if !strings.Contains(html, marker) {
+			t.Errorf("html missing marker %q", marker)
+		}
+	}
+	if strings.Contains(html, "<no value>") || strings.Contains(html, "{{") {
+		t.Error("template leak detected")
+	}
+}
+
+func TestScoreVerdict(t *testing.T) {
+	cases := map[int]string{95: "ok", 75: "good", 55: "warn", 10: "crit"}
+	for score, want := range cases {
+		if cls, _ := scoreVerdict(score); cls != want {
+			t.Errorf("scoreVerdict(%d)=%s want %s", score, cls, want)
+		}
+	}
+}
+
+func TestBuildDataAggregation(t *testing.T) {
+	d := buildData(sampleReport())
+	if d.Critical != 1 || d.High != 1 || d.Medium != 1 || d.Info != 1 {
+		t.Errorf("risk counts wrong: %+v", d)
+	}
+	if len(d.Groups) != 4 {
+		t.Errorf("want 4 module groups, got %d", len(d.Groups))
+	}
+	// MITRE dedup: empty MitreID must not create a chip
+	for _, m := range d.Mitres {
+		if m.ID == "" {
+			t.Error("empty MITRE id leaked into chips")
+		}
+	}
+}
+
+func TestWriteJSONRoundTrip(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "r.json")
+	if err := sampleReport().WriteJSON(p); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(p)
+	s := string(data)
+	if !strings.Contains(s, `"findings": [`) || strings.Contains(s, `"findings": null`) {
+		t.Error("JSON layout regression")
+	}
+}

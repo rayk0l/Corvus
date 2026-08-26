@@ -1,0 +1,101 @@
+# ============================================
+#  Endpoint Security Scanner - .gitignore
+# ============================================
+
+# --- Build artifacts ---
+dist/
+build/
+*.spec.bak
+
+# --- Nuitka build artifacts ---
+*.build/
+*.onefile-build/
+*.dist/
+
+# --- Executables (corvus.exe tracked in repo) ---
+*.exe
+!corvus.exe
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+*.egg
+pip-log.txt
+
+# --- Virtual environments ---
+venv/
+.venv/
+env/
+.env/
+
+# --- IDE ---
+.vscode/
+.cursor/
+.idea/
+*.swp
+*.swo
+*~
+.project
+.settings/
+
+# --- OS files ---
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.DS_Store
+.DS_Store?
+._*
+
+# --- Scan output (reports & logs) ---
+report_*.html
+report_*.json
+corvus_report_*.html
+corvus_report_*.json
+scan_log_*.txt
+*.log
+
+# --- Field scan reports (contain customer/endpoint data — NEVER commit) ---
+SecurityScanReports/
+corvus_hata.txt
+
+# --- Environment files ---
+.env
+.env.local
+
+# --- Claude Code session data ---
+.claude/
+
+# --- Build tool temp ---
+*.manifest
+
+# --- Debug symbols ---
+*.pdb
+
+# --- Test cache ---
+.pytest_cache/
+
+# --- Documentation build ---
+docs/node_modules/
+
+# --- Project instructions (local only) ---
+CLAUDE.md
+corvus.exe
+
+# SDD scratch workspaces
+.superpowers/
+
+# archived legacy binary stays local (91MB) - see backup-pre-squash branch
+legacy-python/corvus.exe
+
+# --- Internal docs & session notes (NEVER publish) ---
+*.md
+!README.md
+session-ses_*.md
+
+# legacy python archive stays local only
+legacy-python/

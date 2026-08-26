@@ -1,0 +1,62 @@
+package core
+
+import "testing"
+
+func f2(module string, risk RiskLevel, title string) Finding {
+	f := NewFinding(module, risk, title, "d")
+	f.Confidence = 60
+	return f
+}
+
+func TestCorrelateActiveC2(t *testing.T) {
+	findings := []Finding{
+		f2("network_scanner", RiskCritical,
+			"Connection to known malicious IP: 1.2.3.4"),
+		f2("persistence_scanner", RiskMedium,
+			"Suspicious persistence: Runs from Temp — evil.exe"),
+	}
+	got := Correlate(findings)
+	if len(got) != 1 {
+		t.Fatalf("expected 1 chain, got %d", len(got))
+	}
+	if got[0].Risk != RiskCritical || got[0].Title != "Attack Chain: Active C2 Implant" {
+		t.Errorf("wrong chain: %+v", got[0])
+	}
+}
+
+func TestCorrelateRequiresAllConditions(t *testing.T) {
+	// persistence alone must NOT fire the C2 rule
+	got := Correlate([]Finding{
+		f2("persistence_scanner", RiskMedium, "Suspicious persistence: x"),
+	})
+	for _, g := range got {
+		if g.Title == "Attack Chain: Active C2 Implant" {
+			t.Error("chain fired with missing condition")
+		}
+	}
+}
+
+func TestCorrelateDefenseEvasion(t *testing.T) {
+	got := Correlate([]Finding{
+		f2("eventlog_scanner", RiskCritical, "System event log was cleared"),
+		f2("security_config_scanner", RiskHigh, "IOAV Protection disabled"),
+	})
+	found := false
+	for _, g := range got {
+		if g.Title == "Attack Chain: Defense Evasion Chain" {
+			found = true
+			if g.Risk != RiskHigh {
+				t.Errorf("want HIGH, got %v", g.Risk)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("defense evasion chain did not fire")
+	}
+}
+
+func TestCorrelateEmpty(t *testing.T) {
+	if got := Correlate(nil); len(got) != 0 {
+		t.Errorf("empty input should yield no chains")
+	}
+}

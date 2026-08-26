@@ -1,0 +1,145 @@
+// Package core defines the platform-agnostic building blocks of Corvus v3:
+// the Finding model, risk levels, risk scoring, and the Scanner contract.
+//
+// Nothing in this package may import OS-specific code. Collectors depend on
+// core; core depends on nothing but the standard library.
+package core
+
+import (
+	"fmt"
+	"strings"
+	"time"
+)
+
+// RiskLevel mirrors legacy-python/src/scanner_core/models.py::RiskLevel.
+type RiskLevel int
+
+const (
+	RiskCritical RiskLevel = iota
+	RiskHigh
+	RiskMedium
+	RiskInfo
+)
+
+func (r RiskLevel) String() string {
+	switch r {
+	case RiskCritical:
+		return "CRITICAL"
+	case RiskHigh:
+		return "HIGH"
+	case RiskMedium:
+		return "MEDIUM"
+	default:
+		return "INFO"
+	}
+}
+
+// ParseRiskLevel parses a legacy risk string ("CRITICAL"|"HIGH"|"MEDIUM"|"INFO").
+func ParseRiskLevel(s string) (RiskLevel, error) {
+	switch strings.ToUpper(strings.TrimSpace(s)) {
+	case "CRITICAL":
+		return RiskCritical, nil
+	case "HIGH":
+		return RiskHigh, nil
+	case "MEDIUM":
+		return RiskMedium, nil
+	case "INFO":
+		return RiskInfo, nil
+	}
+	return RiskInfo, fmt.Errorf("unknown risk level %q", s)
+}
+
+// Deduction returns the score weight of this level.
+// Single source of truth — must stay in sync with scoring.go.
+func (r RiskLevel) Deduction() int {
+	switch r {
+	case RiskCritical:
+		return 15
+	case RiskHigh:
+		return 8
+	case RiskMedium:
+		return 3
+	default:
+		return 0 // INFO is informational only
+	}
+}
+
+// Finding is the single unit of scanner output.
+//
+// Migration notes vs. the Python dataclass:
+//   - Confidence is NEW: 0-100 subjective certainty of the detection.
+//     Hash IOC matches use 95+, heuristic entropy hits use 30-50.
+//   - MitreID lives here, NOT on the Scanner interface: one collector can
+//     emit findings spanning multiple techniques (e.g. T1027.002 + T1204.002).
+type Finding struct {
+	Module      string         `json:"module"`
+	Risk        RiskLevel      `json:"risk"`
+	Title       string         `json:"title"`
+	Description string         `json:"description"`
+	Confidence  int            `json:"confidence"`
+	Details     map[string]any `json:"details,omitempty"`
+	MitreID     string         `json:"mitre_id,omitempty"`
+	Remediation string         `json:"remediation,omitempty"`
+	DetectedAt  time.Time      `json:"detected_at"`
+}
+
+// MarshalJSON renders the risk as its human-readable name.
+func (r RiskLevel) MarshalJSON() ([]byte, error) {
+	return []byte(`"` + r.String() + `"`), nil
+}
+
+// UnmarshalJSON accepts both names and integers.
+func (r *RiskLevel) UnmarshalJSON(data []byte) error {
+	s := strings.Trim(string(data), `"`)
+	switch s {
+	case "CRITICAL":
+		*r = RiskCritical
+	case "HIGH":
+		*r = RiskHigh
+	case "MEDIUM":
+		*r = RiskMedium
+	case "INFO":
+		*r = RiskInfo
+	default:
+		var n int
+		if _, err := fmt.Sscanf(s, "%d", &n); err == nil && n >= 0 && n <= 3 {
+			*r = RiskLevel(n)
+			return nil
+		}
+		return fmt.Errorf("unknown risk level %q", s)
+	}
+	return nil
+}
+
+// NewFinding returns a Finding stamped with the current UTC time.
+func NewFinding(module string, risk RiskLevel, title, description string) Finding {
+	return Finding{
+		Module:      module,
+		Risk:        risk,
+		Title:       title,
+		Description: description,
+		DetectedAt:  time.Now().UTC(),
+	}
+}
+
+// Validate reports whether the finding carries the minimum required fields,
+// mirroring the legacy module contract (module, risk, title, description).
+func (f Finding) Validate() error {
+	var missing []string
+	if f.Module == "" {
+		missing = append(missing, "module")
+	}
+	if f.Title == "" {
+		missing = append(missing, "title")
+	}
+	if f.Description == "" {
+		missing = append(missing, "description")
+	}
+	if f.Confidence < 0 || f.Confidence > 100 {
+		missing = append(missing, fmt.Sprintf("confidence=%d out of range", f.Confidence))
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("invalid finding: missing/invalid %s", strings.Join(missing, ", "))
+	}
+	return nil
+}
