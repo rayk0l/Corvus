@@ -9,11 +9,11 @@ import "testing"
 // audit-parity INFO (conf 15) instead of silent suppression.
 func TestInstallerPolicyMatrix(t *testing.T) {
 	cases := []struct {
-		name                        string
-		trusted, revoked            bool
-		isInstaller, heuristics     bool
-		wantConf                    int
-		wantShortcut                bool
+		name                    string
+		trusted, revoked        bool
+		isInstaller, heuristics bool
+		wantConf                int
+		wantShortcut            bool
 	}{
 		{"trusted installer -> parity info conf15", true, false, true, true, 15, true},
 		{"trusted non-installer heuristics -> trace conf20", true, false, false, true, 20, true},

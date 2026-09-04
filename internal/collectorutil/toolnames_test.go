@@ -16,15 +16,15 @@ func TestROT13(t *testing.T) {
 
 func TestMatchSuspiciousTool(t *testing.T) {
 	cases := map[string]bool{
-		"mimikatz.exe":       true,
-		"PsExec64.exe":       true,
-		"godpotato.exe":      true,
-		"chisel.exe":         true,
-		"nc.exe":             true,
-		"ncat":               true,
-		"notepad.exe":        false,
-		"chrome.exe":         false,
-		"searchengine.exe":   false, // 'seatbelt' must not match this
+		"mimikatz.exe":     true,
+		"PsExec64.exe":     true,
+		"godpotato.exe":    true,
+		"chisel.exe":       true,
+		"nc.exe":           true,
+		"ncat":             true,
+		"notepad.exe":      false,
+		"chrome.exe":       false,
+		"searchengine.exe": false, // 'seatbelt' must not match this
 	}
 	for name, want := range cases {
 		if _, got := MatchSuspiciousTool(name); got != want {

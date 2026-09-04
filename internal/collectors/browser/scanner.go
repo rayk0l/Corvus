@@ -176,7 +176,7 @@ func analyseExtension(browserName, extID, extPath string, m manifest) []core.Fin
 		f.Details = map[string]any{
 			"extension_id": extID, "name": name, "version": m.Version,
 			"browser": browserName, "path": extPath,
-			"sideloaded":     sideloaded,
+			"sideloaded":        sideloaded,
 			"risky_permissions": risky[:min(len(risky), 8)],
 		}
 		f.MitreID = "T1176"

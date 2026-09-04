@@ -29,11 +29,11 @@ func TestParseDisplayDNS(t *testing.T) {
 
 func TestDGADetection(t *testing.T) {
 	cases := map[string]bool{
-		"xjqzpvdrthwlmkue.com":       true,  // long, high entropy
-		"qw7zp8dr4hw1mk2ue9x.com":    true,  // digit-heavy
-		"google.com":                 false,
-		"microsoft":                  false, // no TLD
-		"ab.cd":                      false, // sld too short
+		"xjqzpvdrthwlmkue.com":    true, // long, high entropy
+		"qw7zp8dr4hw1mk2ue9x.com": true, // digit-heavy
+		"google.com":              false,
+		"microsoft":               false, // no TLD
+		"ab.cd":                   false, // sld too short
 	}
 	for domain, want := range cases {
 		if got := isPotentialDGA(domain); got != want {

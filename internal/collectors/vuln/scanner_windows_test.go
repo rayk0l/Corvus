@@ -6,10 +6,10 @@ import "testing"
 
 func TestParseVersion(t *testing.T) {
 	cases := map[string][]int{
-		"1.2.3":        {1, 2, 3},
+		"1.2.3":             {1, 2, 3},
 		"Chrome 120.0.6099": {120, 0, 6099},
-		"v7 (build 5)": {7}, // legacy parity: first numeric group only
-		"":             nil,
+		"v7 (build 5)":      {7}, // legacy parity: first numeric group only
+		"":                  nil,
 	}
 	for in, want := range cases {
 		got := parseVersion(in)

@@ -72,7 +72,7 @@ func TestTrustedSignedSkipExcludesLOLBins(t *testing.T) {
 
 func TestBinKey(t *testing.T) {
 	cases := map[string]string{
-		`powershell.exe`: "powershell.exe",
+		`powershell.exe`:                "powershell.exe",
 		`"C:\Windows\System32\cmd.exe"`: "cmd.exe",
 	}
 	for in, want := range cases {

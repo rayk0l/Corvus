@@ -129,9 +129,9 @@ func scanCloudPaths(out *[]core.Finding) {
 
 // registryCredSources: EXISTENCE checks — values are never read.
 type regSource struct {
-	path     string
-	app      string
-	desc     string
+	path string
+	app  string
+	desc string
 }
 
 var registrySources = []regSource{
