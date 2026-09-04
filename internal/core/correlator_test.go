@@ -5,6 +5,16 @@ import "testing"
 func f2(module string, risk RiskLevel, title string) Finding {
 	f := NewFinding(module, risk, title, "d")
 	f.Confidence = 60
+	switch module {
+	case "network_scanner":
+		f.Kind = "network.malicious_ip"
+	case "persistence_scanner":
+		f.Kind = "persistence.suspicious"
+	case "eventlog_scanner":
+		f.Kind = "eventlog.log_cleared"
+	case "security_config_scanner":
+		f.Kind = "security.control_disabled"
+	}
 	return f
 }
 

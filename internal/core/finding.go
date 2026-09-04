@@ -73,6 +73,7 @@ func (r RiskLevel) Deduction() int {
 //     emit findings spanning multiple techniques (e.g. T1027.002 + T1204.002).
 type Finding struct {
 	Module      string         `json:"module"`
+	Kind        string         `json:"kind"`
 	Risk        RiskLevel      `json:"risk"`
 	Title       string         `json:"title"`
 	Description string         `json:"description"`
@@ -115,6 +116,7 @@ func (r *RiskLevel) UnmarshalJSON(data []byte) error {
 func NewFinding(module string, risk RiskLevel, title, description string) Finding {
 	return Finding{
 		Module:      module,
+		Kind:        module + ".finding",
 		Risk:        risk,
 		Title:       title,
 		Description: description,
@@ -128,6 +130,9 @@ func (f Finding) Validate() error {
 	var missing []string
 	if f.Module == "" {
 		missing = append(missing, "module")
+	}
+	if f.Kind == "" {
+		missing = append(missing, "kind")
 	}
 	if f.Title == "" {
 		missing = append(missing, "title")

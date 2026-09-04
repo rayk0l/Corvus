@@ -37,30 +37,30 @@ type mitreStat struct {
 }
 
 type htmlData struct {
-	R          *Report
-	Critical   int
-	High       int
-	Medium     int
-	Info       int
-	Groups     []moduleGroup
-	Mitres     []mitreStat
-	ScoreClass string
-	ScoreLabel string
-	Generated  string
-	IconURI    string
-	FontCSS    template.CSS // pre-built, safe to emit verbatim in <style>
+	R            *Report
+	Critical     int
+	High         int
+	Medium       int
+	Info         int
+	Groups       []moduleGroup
+	Mitres       []mitreStat
+	VerdictClass string
+	VerdictLabel string
+	Generated    string
+	IconURI      string
+	FontCSS      template.CSS // pre-built, safe to emit verbatim in <style>
 }
 
-func scoreVerdict(score int) (class, label string) {
-	switch {
-	case score >= 90:
-		return "ok", "Excellent"
-	case score >= 70:
-		return "good", "Good"
-	case score >= 50:
-		return "warn", "Fair"
+func verdictStyle(verdict core.Verdict) (class, label string) {
+	switch verdict {
+	case core.VerdictClean:
+		return "ok", "Clean"
+	case core.VerdictSuspicious:
+		return "warn", "Suspicious"
+	case core.VerdictCompromised:
+		return "crit", "Compromised"
 	default:
-		return "crit", "Critical"
+		return "good", "Inconclusive"
 	}
 }
 
@@ -148,7 +148,7 @@ func buildData(r *Report) *htmlData {
 	}
 	sort.Slice(d.Mitres, func(i, j int) bool { return d.Mitres[i].Count > d.Mitres[j].Count })
 
-	d.ScoreClass, d.ScoreLabel = scoreVerdict(r.RiskScore)
+	d.VerdictClass, d.VerdictLabel = verdictStyle(r.Verdict)
 	return d
 }
 

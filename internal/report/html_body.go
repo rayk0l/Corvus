@@ -1,6 +1,6 @@
 package report
 
-// htmlBody is the dashboard markup: score header, stat cards, MITRE
+// htmlBody is the dashboard markup: verdict/coverage header, stat cards, MITRE
 // chips and legacy-style per-module accordions of expandable finding
 // cards with detail tables.
 
@@ -13,7 +13,9 @@ const htmlBody = `<!DOCTYPE html>
 <title>Corvus Report — {{.R.Hostname}}</title>
 <style>{{.FontCSS}}` + cssBlock + `</style>
 </head>
-<body><div class="wrap">
+<body>
+<canvas id="fx-binary" aria-hidden="true"></canvas>
+<div class="wrap">
 
 <header>
   <div class="brand">
@@ -22,16 +24,17 @@ const htmlBody = `<!DOCTYPE html>
       Corvus Endpoint Report</h1>
     <div class="meta">{{.R.Hostname}} · {{.R.GOOS}} ·
       scan {{.R.ScanTime.Format "2006-01-02 15:04 UTC"}} ·
-      {{printf "%.1f" .R.Duration}}s</div>
+      <span class="bbadge">0101</span> ·
+      {{printf "%.1f" .R.Duration}}s · {{.R.Profile}} · pack {{.R.ContentPack.Version}}</div>
   </div>
-  <div class="ring {{.ScoreClass}}" role="img"
-       aria-label="Risk score {{.R.RiskScore}} of 100, {{.ScoreLabel}}">
+  <div class="ring {{.VerdictClass}}" role="img"
+       aria-label="Scan coverage {{printf "%.0f" .R.Coverage}} percent, verdict {{.VerdictLabel}}">
     <svg width="132" height="132" viewBox="0 0 120 120" aria-hidden="true">
       <circle class="track" cx="60" cy="60" r="52"/>
       <circle class="arc" cx="60" cy="60" r="52"
-        stroke-dasharray="{{printf "%.0f" (ringLen .R.RiskScore)}} 999"/>
+        stroke-dasharray="{{printf "%.0f" (ringLen .R.Coverage)}} 999"/>
     </svg>
-    <div class="val"><b>{{.R.RiskScore}}</b><span>{{.ScoreLabel}}</span></div>
+    <div class="val"><b>{{printf "%.0f" .R.Coverage}}%</b><span>{{.VerdictLabel}}</span></div>
   </div>
 </header>
 
@@ -41,6 +44,19 @@ const htmlBody = `<!DOCTYPE html>
   <div class="card medium"><b>{{.Medium}}</b><span>Medium</span></div>
   <div class="card info"><b>{{.Info}}</b><span>Informational</span></div>
 </div>
+
+<section aria-label="Collector coverage">
+  <h2>Collector coverage</h2>
+  <div class="statusgrid">
+  {{range .R.Collectors}}
+    <div class="statusitem {{.Status}}">
+      <span class="statusname">{{.Scanner}}</span>
+      <span class="statusvalue">{{.Status}}</span>
+      {{if .Error}}<span class="statuserror">{{.Error}}</span>{{end}}
+    </div>
+  {{end}}
+  </div>
+</section>
 
 {{if .Mitres}}
 <section aria-label="MITRE ATT&amp;CK coverage">
@@ -112,8 +128,13 @@ const htmlBody = `<!DOCTYPE html>
   </details>
   {{else}}
   <details class="modgroup" open>
+    {{if eq .R.Verdict "CLEAN"}}
     <summary><span class="gname">All clear</span></summary>
-    <div class="empty">&#10003; No suspicious findings — system looks clean.</div>
+    <div class="empty">&#10003; No suspicious findings were detected by the completed scan.</div>
+    {{else}}
+    <summary><span class="gname">No reportable findings</span></summary>
+    <div class="empty">The scan was incomplete. Absence of findings is not evidence that the system is clean.</div>
+    {{end}}
   </details>
   {{end}}
 </section>
@@ -169,6 +190,39 @@ const htmlBody = `<!DOCTYPE html>
   });
 })();
 </script>
+<script>
+/* Binary rain ambience: vanilla canvas, ~24fps, pauses when the tab is
+   hidden and skips entirely under prefers-reduced-motion. */
+(function(){
+  if(window.matchMedia&&matchMedia("(prefers-reduced-motion: reduce)").matches)return;
+  var cv=document.getElementById("fx-binary");
+  if(!cv||!cv.getContext)return;
+  var ctx=cv.getContext("2d"),FS=13,W,H,cols,drops=[];
+  function fit(){W=cv.width=innerWidth;H=cv.height=innerHeight;
+    cols=Math.ceil(W/FS);drops=[];
+    for(var i=0;i<cols;i++)drops.push(Math.random()*-80);}
+  fit();addEventListener("resize",fit);
+  var last=0;
+  function tick(t){
+    requestAnimationFrame(tick);
+    if(document.hidden){last=t;return;}
+    if(t-last<42)return;
+    last=t;
+    ctx.clearRect(0,0,W,H);
+    ctx.font=FS+"px monospace";
+    for(var i=0;i<cols;i++){
+      var y=drops[i]*FS;
+      if(y>0&&y<H+FS){
+        ctx.fillStyle=Math.random()<.06?"rgba(255,255,255,.5)":"rgba(255,255,255,.25)";
+        ctx.fillText(Math.random()<.5?"0":"1",i*FS,y);
+      }
+      drops[i]+=.5;
+      if(drops[i]*FS>H&&Math.random()<.02)drops[i]=Math.random()*-60;
+    }
+  }
+  requestAnimationFrame(tick);
+})();
+</script>
 </body></html>`
 
-func ringLen(score int) float64 { return float64(score) / 100.0 * 326.7 }
+func ringLen(coverage float64) float64 { return coverage / 100.0 * 326.7 }

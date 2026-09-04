@@ -2,7 +2,6 @@ package core
 
 import (
 	"fmt"
-	"strings"
 )
 
 // Cross-module correlation engine — port of legacy correlator.py.
@@ -11,11 +10,11 @@ import (
 // single module could see alone.
 
 type cond struct {
-	Module        string
-	TitleContains string
-	HasRiskMin    bool
-	RiskMin       RiskLevel
-	Any           bool
+	Module     string
+	Kind       string
+	HasRiskMin bool
+	RiskMin    RiskLevel
+	Any        bool
 }
 
 type correlationRule struct {
@@ -34,7 +33,7 @@ var correlationRules = []correlationRule{
 		MitreID:     "T1071",
 		Risk:        RiskCritical,
 		Conds: []cond{
-			{Module: "network_scanner", TitleContains: "malicious ip"},
+			{Module: "network_scanner", Kind: "network.malicious_ip"},
 			{Module: "persistence_scanner", Any: true},
 		},
 	},
@@ -54,8 +53,8 @@ var correlationRules = []correlationRule{
 		MitreID:     "T1562.001",
 		Risk:        RiskHigh,
 		Conds: []cond{
-			{Module: "eventlog_scanner", TitleContains: "clear"},
-			{Module: "security_config_scanner", TitleContains: "disabled"},
+			{Module: "eventlog_scanner", Kind: "eventlog.log_cleared"},
+			{Module: "security_config_scanner", Kind: "security.control_disabled"},
 		},
 	},
 	{
@@ -64,7 +63,7 @@ var correlationRules = []correlationRule{
 		MitreID:     "T1027.002",
 		Risk:        RiskHigh,
 		Conds: []cond{
-			{Module: "file_scanner", TitleContains: "packed"},
+			{Module: "file_scanner", Kind: "file.packed"},
 			{Module: "network_scanner", HasRiskMin: true, RiskMin: RiskMedium},
 		},
 	},
@@ -74,7 +73,7 @@ var correlationRules = []correlationRule{
 		MitreID:     "T1218",
 		Risk:        RiskHigh,
 		Conds: []cond{
-			{Module: "process_scanner", TitleContains: "cmdline"},
+			{Module: "process_scanner", Kind: "process.suspicious_cmdline"},
 			{Module: "scheduled_task_scanner", HasRiskMin: true, RiskMin: RiskMedium},
 		},
 	},
@@ -84,7 +83,7 @@ var correlationRules = []correlationRule{
 		MitreID:     "T1543.003",
 		Risk:        RiskHigh,
 		Conds: []cond{
-			{Module: "eventlog_scanner", TitleContains: "service installed"},
+			{Module: "eventlog_scanner", Kind: "eventlog.service_installed"},
 			{Module: "network_scanner", HasRiskMin: true, RiskMin: RiskMedium},
 		},
 	},
@@ -94,7 +93,7 @@ var correlationRules = []correlationRule{
 		MitreID:     "T1070.001",
 		Risk:        RiskCritical,
 		Conds: []cond{
-			{Module: "eventlog_scanner", TitleContains: "log"},
+			{Module: "eventlog_scanner", Kind: "eventlog.log_cleared"},
 			{Module: "file_scanner", HasRiskMin: true, RiskMin: RiskHigh},
 		},
 	},
@@ -109,8 +108,7 @@ func conditionMatches(c cond, byModule map[string][]Finding) []Finding {
 	}
 	var matched []Finding
 	for _, f := range findings {
-		if c.TitleContains != "" &&
-			!strings.Contains(strings.ToLower(f.Title), strings.ToLower(c.TitleContains)) {
+		if c.Kind != "" && f.Kind != c.Kind {
 			continue
 		}
 		if c.HasRiskMin && riskOrder(f.Risk) > riskOrder(c.RiskMin) {
@@ -118,7 +116,7 @@ func conditionMatches(c cond, byModule map[string][]Finding) []Finding {
 		}
 		matched = append(matched, f)
 	}
-	if c.Any && c.TitleContains == "" && !c.HasRiskMin {
+	if c.Any && c.Kind == "" && !c.HasRiskMin {
 		return findings // whole module counts
 	}
 	return matched

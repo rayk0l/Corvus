@@ -2,8 +2,10 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
+	"time"
 )
 
 // Config is the minimal runtime configuration passed to every scanner.
@@ -16,6 +18,9 @@ type Config struct {
 	SigpackDir          string          // path to sigpack/ (IOC + YARA + FP lists)
 	MaxFileMB           int
 	EnableCommunityYARA bool // --enable-community-yara: load tp/yara/community/
+	Profile             string
+	DeepScan            bool
+	IncludeSensitive    bool
 }
 
 // IsModuleEnabled reports whether a named module should run.
@@ -47,30 +52,73 @@ type Scanner interface {
 
 // Result wraps one scanner's outcome for reporting and timing.
 type Result struct {
-	Scanner  string
-	Findings []Finding
-	Duration float64 // seconds
-	Err      error
+	Scanner       string        `json:"scanner"`
+	Status        ScannerStatus `json:"status"`
+	Required      bool          `json:"required"`
+	StartedAt     time.Time     `json:"started_at"`
+	Duration      float64       `json:"duration_seconds"`
+	ItemsExamined int           `json:"items_examined,omitempty"`
+	Warnings      []string      `json:"warnings,omitempty"`
+	Error         string        `json:"error,omitempty"`
+	FindingCount  int           `json:"finding_count"`
+	Findings      []Finding     `json:"-"`
+	Err           error         `json:"-"`
 }
+
+// ScannerStatus distinguishes a clean collector from one that could not run.
+// A security report must never collapse failed/unsupported work into zero findings.
+type ScannerStatus string
+
+const (
+	StatusSuccess     ScannerStatus = "success"
+	StatusPartial     ScannerStatus = "partial"
+	StatusFailed      ScannerStatus = "failed"
+	StatusUnsupported ScannerStatus = "unsupported"
+	StatusSkipped     ScannerStatus = "skipped"
+)
+
+var (
+	ErrUnsupported = errors.New("collector unsupported on this platform")
+	ErrDisabled    = errors.New("collector disabled")
+)
 
 // Run executes a single scanner with panic recovery, mirroring the
 // legacy orchestrator's "log and continue" behaviour.
 func Run(ctx context.Context, s Scanner, cfg *Config) (res Result) {
 	res.Scanner = s.Name()
+	res.StartedAt = time.Now().UTC()
+	res.Status = StatusSuccess
+	defer func() { res.Duration = time.Since(res.StartedAt).Seconds() }()
 	if cfg.SkipHeavy && s.Heavy() {
+		res.Status = StatusSkipped
 		return res
 	}
 	if !cfg.IsModuleEnabled(s.Name()) {
+		res.Status = StatusSkipped
 		return res
 	}
 	defer func() {
 		if r := recover(); r != nil {
 			res.Err = fmt.Errorf("panic in %s: %v", s.Name(), r)
+			res.Error = res.Err.Error()
+			res.Status = StatusFailed
 		}
 	}()
 	findings, err := s.Scan(ctx, cfg)
 	res.Findings = findings
+	res.FindingCount = len(findings)
 	res.Err = err
+	if err != nil {
+		res.Error = err.Error()
+		switch {
+		case errors.Is(err, ErrUnsupported), errors.Is(err, ErrDisabled):
+			res.Status = StatusUnsupported
+		case len(findings) > 0:
+			res.Status = StatusPartial
+		default:
+			res.Status = StatusFailed
+		}
+	}
 	return res
 }
 
