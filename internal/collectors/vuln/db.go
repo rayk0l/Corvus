@@ -38,6 +38,10 @@ type cveDB struct {
 	Entries []softwareGroup `json:"entries"`
 }
 
+// The legacy matcher is intentionally gated off: it cannot safely interpret
+// CISA KEV product presence as proof that an installed version is vulnerable.
+const vulnerabilityEngineEnabled = false
+
 // loadCVEs reads the sigpack CVE database.
 func loadCVEs(baseDir string) *cveDB {
 	if baseDir == "" {

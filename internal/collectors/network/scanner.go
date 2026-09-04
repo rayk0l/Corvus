@@ -12,6 +12,7 @@ import (
 
 	"github.com/rayk0l/corvus/internal/collectorutil"
 	"github.com/rayk0l/corvus/internal/core"
+	"github.com/rayk0l/corvus/internal/wintrust"
 	"github.com/shirou/gopsutil/v4/net"
 )
 
@@ -41,7 +42,7 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 
 	conns, err := net.ConnectionsWithContext(ctx, "tcp")
 	if err != nil {
-		return nil, nil // degrade gracefully
+		return nil, fmt.Errorf("enumerate TCP connections: %w", err)
 	}
 
 	findings := make([]core.Finding, 0)
@@ -88,6 +89,7 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 			f := core.NewFinding(moduleName, core.RiskCritical,
 				"Connection to known malicious IP: "+remoteIP,
 				"Process '"+proc.Name+"' is connected to a known C2/malicious IP.")
+			f.Kind = "network.malicious_ip"
 			f.Confidence = 95
 			f.Details = mkDetails(nil)
 			f.MitreID = "T1071"
@@ -145,13 +147,19 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 
 		// ---- Check 4: unsigned binary from user path (Phase 3 adds signature check) ----
 		if collectorutil.IsSuspiciousUserlandPath(proc.Exe) && !reported[reportKey] {
+			sig := wintrust.CheckFileSignature(proc.Exe)
+			if sig.Trusted && !sig.Revoked {
+				continue
+			}
 			reported[reportKey] = true
 			f := core.NewFinding(moduleName, core.RiskMedium,
 				fmt.Sprintf("User-path process with network: %s -> %s", proc.Name, remoteIP),
 				"Binary from a user-writable directory has an external connection.")
-			f.Confidence = 35 // low until signature verification lands
+			f.Kind = "network.user_path_connection"
+			f.Confidence = 55
 			f.Details = mkDetails(map[string]any{
-				"note": "signature verification pending (Phase 3)",
+				"signature_trusted": sig.Trusted,
+				"signature_revoked": sig.Revoked,
 			})
 			f.MitreID = "T1036"
 			f.Remediation = "Verify this software is expected."

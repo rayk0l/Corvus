@@ -63,6 +63,7 @@ func analyseEntries(ctx context.Context, entries []rawEntry) ([]core.Finding, er
 			f := core.NewFinding(moduleName, p.risk,
 				fmt.Sprintf("Suspicious persistence: %s — %s", p.description, e.name),
 				fmt.Sprintf("Persistence entry in %s matches '%s'.", e.source, p.description))
+			f.Kind = "persistence.suspicious"
 			f.Confidence = 75
 			f.Details = map[string]any{
 				"source":  e.source,

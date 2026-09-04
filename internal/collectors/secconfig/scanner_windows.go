@@ -53,6 +53,11 @@ type check struct {
 
 func mk(risk core.RiskLevel, title, desc, mitre string, conf int) core.Finding {
 	f := core.NewFinding(moduleName, risk, title, desc)
+	lowerTitle := strings.ToLower(title)
+	if strings.Contains(lowerTitle, "disabled") || strings.Contains(lowerTitle, " off") ||
+		strings.Contains(lowerTitle, "not protected") {
+		f.Kind = "security.control_disabled"
+	}
 	f.Confidence = conf
 	f.MitreID = mitre
 	f.Remediation = "Apply the corresponding hardening baseline."

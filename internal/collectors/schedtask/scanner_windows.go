@@ -33,7 +33,7 @@ var lolbins = map[string]bool{
 }
 
 type argPattern struct {
-	re  *regexp.Regexp
+	re   *regexp.Regexp
 	desc string
 }
 
@@ -68,7 +68,7 @@ type taskXML struct {
 	Settings struct {
 		Hidden string `xml:"Hidden"`
 	} `xml:"Settings"`
-	Author string `xml:"RegistrationInfo>Author"`
+	Author  string `xml:"RegistrationInfo>Author"`
 	Actions struct {
 		Exec []struct {
 			Command   string `xml:"Command"`
@@ -262,12 +262,13 @@ func analyse(t *parsedTask) []core.Finding {
 		f := core.NewFinding(moduleName, risk, title,
 			fmt.Sprintf("Task runs %s %s (author: %s).",
 				act.Command, truncate(act.Arguments, 120), authorOrUnknown(t)))
+		f.Kind = "persistence.scheduled_task"
 		f.Confidence = 70
 		f.Details = map[string]any{
 			"task_name": t.name, "task_path": t.path,
-			"command": truncate(act.Command, 300),
+			"command":   truncate(act.Command, 300),
 			"arguments": truncate(act.Arguments, 600),
-			"hidden": t.hidden, "elevated": t.elevated,
+			"hidden":    t.hidden, "elevated": t.elevated,
 			"matched_patterns": matched,
 			"author":           t.author,
 		}
@@ -339,8 +340,8 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 		findings = append(findings, analyse(t)...)
 		return nil
 	})
-	if err != nil && err != context.Canceled {
-		return findings, nil
+	if err != nil {
+		return findings, fmt.Errorf("enumerate scheduled tasks: %w", err)
 	}
 	fmt.Printf("  [i] Parsed %d task(s)\n", count)
 	return findings, nil

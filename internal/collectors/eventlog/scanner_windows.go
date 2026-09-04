@@ -4,6 +4,7 @@ package eventlog
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -19,15 +20,33 @@ func (s *Scanner) Heavy() bool  { return false }
 
 func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, error) {
 	findings := make([]core.Finding, 0)
+	var sourceErrors []error
+	for _, probe := range []struct {
+		log string
+		id  int
+	}{
+		{"Security", 4625}, {"System", 7045},
+		{"Microsoft-Windows-PowerShell/Operational", 4104},
+	} {
+		if _, err := queryEvents(ctx, probe.log, []int{probe.id}, 1); err != nil {
+			sourceErrors = append(sourceErrors, fmt.Errorf("%s: %w", probe.log, err))
+		}
+	}
 
 	findings = append(findings, s.scanSecurityLog(ctx)...)
 	findings = append(findings, s.scanSystemLog(ctx)...)
-	findings = append(findings, s.scanPowerShellLog(ctx)...)
-	return findings, nil
+	findings = append(findings, s.scanPowerShellLog(ctx, cfg.IncludeSensitive)...)
+	return findings, errors.Join(sourceErrors...)
 }
 
 func mkF(risk core.RiskLevel, title, desc, mitre string, details map[string]any) core.Finding {
 	f := core.NewFinding(moduleName, risk, title, desc)
+	switch details["event_id"] {
+	case 7045:
+		f.Kind = "eventlog.service_installed"
+	case 104, 1102:
+		f.Kind = "eventlog.log_cleared"
+	}
 	f.Confidence = 75
 	f.Details = details
 	f.MitreID = mitre
@@ -70,10 +89,10 @@ func (s *Scanner) scanSecurityLog(ctx context.Context) []core.Finding {
 			desc = fmt.Sprintf("Account '%s' received %d failed logons.", worstAcct, worstCount)
 		}
 		f := mkF(risk, title, desc, "T1110", map[string]any{
-			"event_id":        4625,
-			"total_failed":    len(events),
-			"worst_account":   worstAcct,
-			"worst_count":     worstCount,
+			"event_id":          4625,
+			"total_failed":      len(events),
+			"worst_account":     worstAcct,
+			"worst_count":       worstCount,
 			"distinct_accounts": len(perAccount),
 		})
 		out = append(out, f)
@@ -157,7 +176,7 @@ func (s *Scanner) scanSystemLog(ctx context.Context) []core.Finding {
 }
 
 // scanPowerShellLog: script block logging content (4104) + config gap.
-func (s *Scanner) scanPowerShellLog(ctx context.Context) []core.Finding {
+func (s *Scanner) scanPowerShellLog(ctx context.Context, includeSensitive bool) []core.Finding {
 	var out []core.Finding
 
 	blocks, err := queryEvents(ctx, "Microsoft-Windows-PowerShell/Operational",
@@ -201,10 +220,13 @@ func (s *Scanner) scanPowerShellLog(ctx context.Context) []core.Finding {
 			tokens = append(tokens, fmt.Sprintf("%s ×%d", k, c))
 			total += c
 		}
+		desc := fmt.Sprintf("Matched tokens: %s.", strings.Join(tokens, ", "))
+		if includeSensitive {
+			desc += " Sample: " + truncate(sample, 200)
+		}
 		out = append(out, mkF(core.RiskMedium,
 			fmt.Sprintf("Suspicious PowerShell script blocks logged (%d)", total),
-			fmt.Sprintf("Matched tokens: %s. Sample: %s",
-				strings.Join(tokens, ", "), truncate(sample, 200)),
+			desc,
 			"T1059.001",
 			map[string]any{"matched_tokens": counts, "total_blocks": total}))
 	}

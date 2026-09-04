@@ -20,13 +20,13 @@ import (
 const moduleName = "memory_scanner"
 
 const (
-	processVMRead         = 0x0010
-	processQueryInfo      = 0x0400
-	memCommit             = 0x1000
-	pageExecuteReadWrite  = 0x40
-	pageExecuteWriteCopy  = 0x80
-	minRWXSize            = 4096
-	largeRWXThreshold     = 1 << 20 // 1 MB
+	processVMRead        = 0x0010
+	processQueryInfo     = 0x0400
+	memCommit            = 0x1000
+	pageExecuteReadWrite = 0x40
+	pageExecuteWriteCopy = 0x80
+	minRWXSize           = 4096
+	largeRWXThreshold    = 1 << 20 // 1 MB
 )
 
 var (
@@ -61,7 +61,7 @@ var jitProcesses = map[string]bool{
 	"powershell.exe": true, "pwsh.exe": true, "dotnet.exe": true,
 	"java.exe": true, "javaw.exe": true, "node.exe": true,
 	"firefox.exe": true,
-	"steam.exe": true, "steamwebhelper": true,
+	"steam.exe":   true, "steamwebhelper": true,
 	"epicgameslauncher.exe": true,
 }
 
@@ -144,7 +144,7 @@ func (s *Scanner) Heavy() bool  { return false }
 func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, error) {
 	snapshot, err := createSnapshot()
 	if err != nil {
-		return nil, nil // degrade silently
+		return nil, fmt.Errorf("create process snapshot: %w", err)
 	}
 	defer syscall.CloseHandle(snapshot)
 
@@ -213,7 +213,7 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 		f.Confidence = conf
 		f.Details = map[string]any{
 			"process": name, "pid": pid, "path": proc.path,
-			"rwx_regions": count,
+			"rwx_regions":   count,
 			"has_large_rwx": large,
 		}
 		f.MitreID = "T1055"

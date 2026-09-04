@@ -18,5 +18,5 @@ func (s *Scanner) Name() string {
 func (s *Scanner) Heavy() bool { return false }
 
 func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, error) {
-	return nil, nil
+	return nil, core.ErrUnsupported
 }

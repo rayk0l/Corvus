@@ -194,13 +194,18 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 		}
 		f := core.NewFinding(moduleName, risk,
 			fmt.Sprintf("Suspicious PowerShell history: %s (%dx)", pat.desc, h.count),
-			fmt.Sprintf("History contains %d command(s) matching '%s'. Sample: %s",
-				h.count, pat.desc, truncate(h.line, 200)))
+			fmt.Sprintf("History contains %d command(s) matching '%s'.",
+				h.count, pat.desc))
 		f.Confidence = 70
 		f.Details = map[string]any{
 			"occurrences": h.count,
-			"sample":      truncate(h.line, 300),
 			"pattern":     pat.desc,
+		}
+		if cfg.IncludeSensitive {
+			f.Description += " Sample: " + truncate(h.line, 200)
+			f.Details["sample"] = truncate(h.line, 300)
+		} else {
+			f.Details["sample"] = "[redacted; rerun with --include-sensitive-evidence]"
 		}
 		f.MitreID = pat.mitre
 		f.Remediation = "Review PowerShell history for unauthorized activity."

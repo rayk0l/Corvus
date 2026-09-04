@@ -11,6 +11,7 @@ import (
 
 	"github.com/rayk0l/corvus/internal/collectorutil"
 	"github.com/rayk0l/corvus/internal/core"
+	"github.com/rayk0l/corvus/internal/wintrust"
 	"github.com/shirou/gopsutil/v4/net"
 )
 
@@ -24,6 +25,12 @@ var legitimatePorts = map[int]string{
 	5432: "PostgreSQL", 25: "SMTP", 110: "POP3", 143: "IMAP",
 	587: "SMTP-S", 993: "IMAPS", 995: "POP3S", 21: "FTP", 22: "SSH",
 	23: "Telnet", 8080: "HTTP-Alt", 8443: "HTTPS-Alt", 5040: "WFP",
+}
+
+var exposedServicePorts = map[int]string{
+	21: "FTP", 22: "SSH", 23: "Telnet", 445: "SMB", 1433: "MSSQL",
+	3306: "MySQL", 3389: "RDP", 5432: "PostgreSQL", 5985: "WinRM",
+	5986: "WinRM-S",
 }
 
 // highRiskPorts are known backdoor/RAT listeners.
@@ -64,7 +71,7 @@ func (s *Scanner) Heavy() bool  { return false }
 func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, error) {
 	conns, err := net.ConnectionsWithContext(ctx, "tcp")
 	if err != nil {
-		return nil, nil // access denied or unsupported platform — degrade
+		return nil, fmt.Errorf("enumerate listening TCP ports: %w", err)
 	}
 
 	findings := make([]core.Finding, 0)
@@ -97,6 +104,7 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 				fmt.Sprintf("Backdoor port %d open: %s", port, desc),
 				fmt.Sprintf("Port %d (%s) is listening. Known backdoor/RAT port.", port, desc))
 			f.Confidence = 90
+			f.Kind = "port.known_backdoor"
 			f.Details = mkDetails()
 			f.MitreID = "T1571"
 			f.Remediation = fmt.Sprintf("Kill PID %d and investigate backdoor activity.", proc.PID)
@@ -111,9 +119,24 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 				fmt.Sprintf("Suspicious port %d open: %s", port, desc),
 				fmt.Sprintf("Port %d (%s) is listening.", port, desc))
 			f.Confidence = 65
+			f.Kind = "port.suspicious_listener"
 			f.Details = mkDetails()
 			f.MitreID = "T1571"
 			f.Remediation = fmt.Sprintf("Investigate the process on port %d.", port)
+			findings = append(findings, f)
+			continue
+		}
+
+		if desc, exposed := exposedServicePorts[port]; exposed && wideBind(c.Laddr.IP) {
+			reported[port] = true
+			f := core.NewFinding(moduleName, core.RiskMedium,
+				fmt.Sprintf("Externally exposed %s listener: %s", desc, bindAddr),
+				fmt.Sprintf("%s is bound to all interfaces; verify firewall and business need.", desc))
+			f.Kind = "port.exposed_service"
+			f.Confidence = 65
+			f.Details = mkDetails()
+			f.MitreID = "T1049"
+			f.Remediation = "Restrict the bind address and firewall scope to trusted networks."
 			findings = append(findings, f)
 			continue
 		}
@@ -131,6 +154,10 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 
 		// ---- Check 3: unsigned binary from user-writable dir listening ----
 		if collectorutil.IsSuspiciousUserlandPath(proc.Exe) {
+			sig := wintrust.CheckFileSignature(proc.Exe)
+			if sig.Trusted && !sig.Revoked {
+				continue
+			}
 			reported[port] = true
 			f := core.NewFinding(moduleName, core.RiskMedium,
 				fmt.Sprintf("User-path listener on port %d: %s", port, proc.Name),
@@ -138,13 +165,21 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 					"Verify this software is expected.")
 			f.Confidence = 40 // signature check pending (Phase 3) — keep low
 			f.Details = mkDetails()
-			f.Details["note"] = "signature verification pending (Phase 3)"
+			f.Kind = "port.user_path_listener"
+			f.Confidence = 55
+			f.Details["signature_trusted"] = sig.Trusted
+			f.Details["signature_revoked"] = sig.Revoked
 			f.MitreID = "T1571"
 			f.Remediation = fmt.Sprintf("Investigate '%s' on port %d.", proc.Name, port)
 			findings = append(findings, f)
 		}
 	}
 	return findings, nil
+}
+
+func wideBind(ip string) bool {
+	ip = lower(ip)
+	return ip == "" || ip == "0.0.0.0" || ip == "::" || ip == "[::]"
 }
 
 func lower(s string) string {

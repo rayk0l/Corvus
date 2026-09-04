@@ -34,7 +34,8 @@ const (
 var targetExtensions = map[string]bool{
 	".exe": true, ".dll": true, ".scr": true, ".cpl": true, ".msi": true,
 	".ps1": true, ".bat": true, ".cmd": true, ".vbs": true, ".js": true,
-	".hta": true, ".wsf": true,
+	".hta": true, ".wsf": true, ".com": true, ".sys": true, ".ocx": true,
+	".so": true, ".dylib": true, ".sh": true, ".py": true, ".jar": true,
 }
 
 // skipDirNames are never descended into (huge, irrelevant, or noisy).
@@ -42,6 +43,7 @@ var skipDirNames = map[string]bool{
 	"winsxs": true, "servicing": true, "installer": true, "assembly": true,
 	"microsoft.net": true, "softwaredistribution": true, "node_modules": true,
 	".git": true, ".svn": true, "recycle": true, "$recycle.bin": true,
+	"proc": true, "sys": true, "dev": true, "run": true,
 }
 
 type Scanner struct{}
@@ -54,6 +56,12 @@ func (s *Scanner) Heavy() bool { return true } // skipped by --quick
 
 func (st *scanState) addFinding(f core.Finding) {
 	st.mu.Lock()
+	if hash, _ := f.Details["sha256"].(string); hash != "" {
+		if paths := st.hashPaths[hash]; len(paths) > 0 {
+			f.Details["paths"] = append([]string{}, paths...)
+		}
+		st.hashFindings[hash] = append(st.hashFindings[hash], len(st.findings))
+	}
 	st.findings = append(st.findings, f)
 	st.mu.Unlock()
 }
@@ -70,7 +78,20 @@ func (st *scanState) tryClaimTitle(title string) bool {
 
 // defaultScanDirs returns high-risk directories per platform
 // (legacy "Phase 1"; full-disk mode arrives with a --full flag later).
-func defaultScanDirs() []string {
+func defaultScanDirs(deep bool) []string {
+	if deep {
+		if runtime.GOOS == "windows" {
+			var drives []string
+			for letter := 'C'; letter <= 'Z'; letter++ {
+				root := fmt.Sprintf("%c:\\", letter)
+				if st, err := os.Stat(root); err == nil && st.IsDir() {
+					drives = append(drives, root)
+				}
+			}
+			return drives
+		}
+		return []string{"/"}
+	}
 	var dirs []string
 	if home, err := os.UserHomeDir(); err == nil {
 		for _, sub := range []string{"Downloads", "Desktop", "Documents"} {
@@ -105,6 +126,8 @@ type scanState struct {
 	engine       *signatureEngine
 	yara         *yaraEngine
 	seenHashes   map[string]bool // sha256 -> collapsed
+	hashPaths    map[string][]string
+	hashFindings map[string][]int
 	seenTitles   map[string]bool // PE heuristic title dedup
 	filesScanned int
 }
@@ -121,16 +144,24 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 		}
 	}
 
-	st := &scanState{
-		badHashes:  collectorutil.LoadIOCFile(cfg.SigpackDir, filepath.Join("tp", "bad_hashes.txt")),
-		engine:     loadSignatures(cfg.SigpackDir),
-		yara:       newYaraEngine(filepath.Join(cfg.SigpackDir, "tp", "yara"), cfg.EnableCommunityYARA),
-		seenHashes: map[string]bool{},
-		seenTitles: map[string]bool{},
+	var yara *yaraEngine
+	if cfg.SigpackDir != "" {
+		yara = newYaraEngine(filepath.Join(cfg.SigpackDir, "tp", "yara"), cfg.EnableCommunityYARA)
+		// The curated local list is the only revocation source; no CRL or
+		// OCSP request is made during an offline scan.
+		wintrust.SetRevokedListPath(filepath.Join(cfg.SigpackDir, "tp", "revoked_certs.txt"))
+	} else {
+		wintrust.SetRevokedListPath("")
 	}
-	// Local revoked-cert list for signature gating (offline-first,
-	// curated; ships empty — no CRL/OCSP is ever contacted).
-	wintrust.SetRevokedListPath(filepath.Join(cfg.SigpackDir, "tp", "revoked_certs.txt"))
+	st := &scanState{
+		badHashes:    collectorutil.LoadIOCFile(cfg.SigpackDir, filepath.Join("tp", "bad_hashes.txt")),
+		engine:       loadSignatures(cfg.SigpackDir),
+		yara:         yara,
+		seenHashes:   map[string]bool{},
+		hashPaths:    map[string][]string{},
+		hashFindings: map[string][]int{},
+		seenTitles:   map[string]bool{},
+	}
 	if len(st.badHashes) > 0 {
 		fmt.Printf("  [i] %d bad hashes loaded\n", len(st.badHashes))
 	}
@@ -143,11 +174,18 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 
 	// Phase A: collect candidate paths (sequential walk).
 	var paths []string
-	for _, dir := range defaultScanDirs() {
+	depthLimit := maxDepth
+	if cfg.DeepScan {
+		// Deep scans intentionally traverse the complete selected filesystem.
+		// The directory exclusion list still protects pseudo filesystems and
+		// other paths that cannot contain useful executable evidence.
+		depthLimit = int(^uint(0) >> 1)
+	}
+	for _, dir := range defaultScanDirs(cfg.DeepScan) {
 		if ctx.Err() != nil {
 			return st.findings, ctx.Err()
 		}
-		st.collect(ctx, dir, 0, &paths)
+		st.collect(ctx, dir, 0, depthLimit, &paths)
 	}
 	fmt.Printf("  [i] %d target files queued\n", len(paths))
 
@@ -170,17 +208,17 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 			}
 		}()
 	}
-loop:
 	for i, p := range paths {
 		select {
 		case <-ctx.Done():
-			break loop
-		default:
+			close(jobs)
+			wg.Wait()
+			return st.findings, ctx.Err()
+		case jobs <- p:
 		}
 		if i%1000 == 0 && i > 0 {
 			fmt.Printf("  [i] %d/%d files analysed...\n", i, len(paths))
 		}
-		jobs <- p
 	}
 	close(jobs)
 	wg.Wait()
@@ -215,8 +253,8 @@ func installerPolicy(trusted, revoked, isInstaller, heuristics bool) (int, bool)
 	return 0, false
 }
 
-func (st *scanState) collect(ctx context.Context, dir string, depth int, out *[]string) {
-	if depth > maxDepth {
+func (st *scanState) collect(ctx context.Context, dir string, depth, depthLimit int, out *[]string) {
+	if depth > depthLimit {
 		return
 	}
 	entries, err := os.ReadDir(dir)
@@ -235,10 +273,10 @@ func (st *scanState) collect(ctx context.Context, dir string, depth int, out *[]
 			if skipDirNames[name] || strings.HasPrefix(name, "go-build") {
 				continue // go-build = ephemeral Go test/build caches
 			}
-			st.collect(ctx, p, depth+1, out)
+			st.collect(ctx, p, depth+1, depthLimit, out)
 			continue
 		}
-		if !targetExtensions[strings.ToLower(filepath.Ext(e.Name()))] {
+		if !targetExtensions[strings.ToLower(filepath.Ext(e.Name()))] && !hasNativeExecutableMagic(p) {
 			continue
 		}
 		info, err := e.Info()
@@ -247,6 +285,28 @@ func (st *scanState) collect(ctx context.Context, dir string, depth int, out *[]
 		}
 		*out = append(*out, p)
 	}
+}
+
+func hasNativeExecutableMagic(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var magic [4]byte
+	if _, err := io.ReadFull(f, magic[:]); err != nil {
+		return false
+	}
+	if magic[0] == 0x7f && string(magic[1:]) == "ELF" {
+		return true
+	}
+	switch magic {
+	case [4]byte{0xfe, 0xed, 0xfa, 0xce}, [4]byte{0xce, 0xfa, 0xed, 0xfe},
+		[4]byte{0xfe, 0xed, 0xfa, 0xcf}, [4]byte{0xcf, 0xfa, 0xed, 0xfe},
+		[4]byte{0xca, 0xfe, 0xba, 0xbe}:
+		return true
+	}
+	return false
 }
 
 func (st *scanState) scanFile(path, ext string) {
@@ -267,8 +327,14 @@ func (st *scanState) scanFile(path, ext string) {
 		sumHex = hex.EncodeToString(sum[:])
 		st.mu.Lock()
 		dup := seenHashes[sumHex]
+		st.hashPaths[sumHex] = append(st.hashPaths[sumHex], path)
 		if !dup {
 			seenHashes[sumHex] = true
+		} else {
+			paths := append([]string{}, st.hashPaths[sumHex]...)
+			for _, idx := range st.hashFindings[sumHex] {
+				st.findings[idx].Details["paths"] = paths
+			}
 		}
 		st.mu.Unlock()
 		if dup {
@@ -356,7 +422,7 @@ func (st *scanState) scanFile(path, ext string) {
 		switch conf {
 		case 15: // trusted signed installer — audit parity, never silent
 			title := fmt.Sprintf("Signed installer package: %s", base)
-			if st.tryClaimTitle(title) {
+			if st.tryClaimTitle(title + "|" + sumHex) {
 				f := core.NewFinding(moduleName, core.RiskInfo, title,
 					"Binary verified against a machine-trusted root AND built by a "+
 						"known installer framework — compressed payload is expected. "+
@@ -375,7 +441,7 @@ func (st *scanState) scanFile(path, ext string) {
 			}
 		case 20: // trusted heuristic trace
 			title := fmt.Sprintf("Signed heuristic match: %s", base)
-			if st.tryClaimTitle(title) {
+			if st.tryClaimTitle(title + "|" + sumHex) {
 				f := core.NewFinding(moduleName, core.RiskInfo, title,
 					"Binary verified against a machine-trusted root but carries "+
 						"packed/high-entropy/RWX sections. Expected for installers, "+
@@ -394,7 +460,7 @@ func (st *scanState) scanFile(path, ext string) {
 			}
 		case 30: // untrusted (or revoked-signed) installer payload
 			title := fmt.Sprintf("Installer package: %s", base)
-			if st.tryClaimTitle(title) {
+			if st.tryClaimTitle(title + "|" + sumHex) {
 				desc := "Binary built by a known installer framework with compressed/high-entropy " +
 					"sections — normal for installers, not a packing indicator."
 				details := map[string]any{
@@ -420,7 +486,7 @@ func (st *scanState) scanFile(path, ext string) {
 	// Packer TOOL itself (upx.exe etc.) — packed by its own nature.
 	if len(pe.packerSections) > 0 && isPackerToolItself(path, base) {
 		title := fmt.Sprintf("Packer tool detected: %s", base)
-		if st.tryClaimTitle(title) {
+		if st.tryClaimTitle(title + "|" + sumHex) {
 			f := core.NewFinding(moduleName, core.RiskInfo, title,
 				"This is a packing utility, not packed malware.")
 			f.Confidence = 85
@@ -436,11 +502,12 @@ func (st *scanState) scanFile(path, ext string) {
 		return
 	}
 
-	emit := func(title, desc string, risk core.RiskLevel, conf int, extra map[string]any) {
-		if !st.tryClaimTitle(title) {
+	emit := func(kind, title, desc string, risk core.RiskLevel, conf int, extra map[string]any) {
+		if !st.tryClaimTitle(title + "|" + sumHex) {
 			return
 		}
 		f := core.NewFinding(moduleName, risk, title, desc)
+		f.Kind = kind
 		f.Confidence = conf
 		d := map[string]any{"path": path, "sha256": sumHex}
 		for k, v := range extra {
@@ -453,19 +520,19 @@ func (st *scanState) scanFile(path, ext string) {
 	}
 
 	if len(pe.packerSections) > 0 {
-		emit(fmt.Sprintf("Packed executable detected: %s", base),
+		emit("file.packed", fmt.Sprintf("Packed executable detected: %s", base),
 			fmt.Sprintf("PE contains known packer section(s): %s.", strings.Join(pe.packerSections, ", ")),
 			core.RiskHigh, 55,
 			map[string]any{"packer_sections": pe.packerSections})
 	}
 	if len(pe.highEntropy) > 0 {
-		emit(fmt.Sprintf("High-entropy PE sections: %s", base),
+		emit("file.high_entropy", fmt.Sprintf("High-entropy PE sections: %s", base),
 			"PE sections with entropy >7.0 (packed/encrypted).",
 			core.RiskMedium, 40,
 			map[string]any{"high_entropy_sections": pe.highEntropy})
 	}
 	if len(pe.rwxSections) > 0 {
-		emit(fmt.Sprintf("RWX PE sections: %s", base),
+		emit("file.rwx_section", fmt.Sprintf("RWX PE sections: %s", base),
 			"PE has writable+executable sections — possible self-modifying code.",
 			core.RiskMedium, 45,
 			map[string]any{"rwx_sections": pe.rwxSections})

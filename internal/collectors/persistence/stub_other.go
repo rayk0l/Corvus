@@ -2,8 +2,10 @@
 
 package persistence
 
+import "github.com/rayk0l/corvus/internal/core"
+
 // platformEntries is a no-op on platforms without a dedicated
 // persistence implementation (BSDs and other exotic GOOS values).
 func platformEntries() ([]rawEntry, error) {
-	return nil, nil
+	return nil, core.ErrUnsupported
 }

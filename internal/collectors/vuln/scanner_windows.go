@@ -80,6 +80,9 @@ func (s *Scanner) Name() string { return moduleName }
 func (s *Scanner) Heavy() bool  { return false }
 
 func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, error) {
+	if !vulnerabilityEngineEnabled {
+		return nil, fmt.Errorf("%w: version-aware matcher is being rebuilt", core.ErrDisabled)
+	}
 	db := loadCVEs(cfg.SigpackDir)
 	if len(db.Entries) == 0 {
 		fmt.Println("  [!] No CVE database loaded")

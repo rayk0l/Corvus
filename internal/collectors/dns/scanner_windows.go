@@ -140,7 +140,7 @@ var fortiTelemetry = regexp.MustCompile(`^fct-[0-9a-f]{16,}-[0-9a-z]{6,}`)
 func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, error) {
 	out, err := exec.CommandContext(ctx, "ipconfig", "/displaydns").Output()
 	if err != nil {
-		return nil, nil // degrade silently (service off, restricted…)
+		return nil, fmt.Errorf("read DNS cache: %w", err)
 	}
 	names := parseDisplayDNS(string(out))
 	fmt.Printf("  [i] %d cached DNS entries\n", len(names))

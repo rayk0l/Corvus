@@ -2,6 +2,7 @@ package filescan
 
 import (
 	"encoding/binary"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -137,5 +138,63 @@ func TestShannonEntropy(t *testing.T) {
 	}
 	if e := shannonEntropy(mixed); e < 7.9 {
 		t.Errorf("uniform-random-ish bytes should have ~8 entropy, got %.3f", e)
+	}
+}
+
+func TestHasNativeExecutableMagic(t *testing.T) {
+	tests := []struct {
+		name  string
+		magic []byte
+		want  bool
+	}{
+		{name: "ELF", magic: []byte{0x7f, 'E', 'L', 'F'}, want: true},
+		{name: "MachO64", magic: []byte{0xcf, 0xfa, 0xed, 0xfe}, want: true},
+		{name: "fat MachO", magic: []byte{0xca, 0xfe, 0xba, 0xbe}, want: true},
+		{name: "plain", magic: []byte("text"), want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "extensionless")
+			if err := os.WriteFile(path, tt.magic, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if got := hasNativeExecutableMagic(path); got != tt.want {
+				t.Fatalf("hasNativeExecutableMagic() = %t, want %t", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDuplicateHashAggregatesPaths(t *testing.T) {
+	dir := t.TempDir()
+	first := filepath.Join(dir, "first.bin")
+	second := filepath.Join(dir, "second.bin")
+	content := []byte("known malicious fixture")
+	for _, path := range []string{first, second} {
+		if err := os.WriteFile(path, content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sum, err := hashFile(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := fmt.Sprintf("%x", sum)
+	st := &scanState{
+		badHashes:    map[string]bool{hash: true},
+		engine:       &signatureEngine{},
+		seenHashes:   map[string]bool{},
+		hashPaths:    map[string][]string{},
+		hashFindings: map[string][]int{},
+		seenTitles:   map[string]bool{},
+	}
+	st.scanFile(first, ".bin")
+	st.scanFile(second, ".bin")
+	if len(st.findings) != 1 {
+		t.Fatalf("got %d findings, want one deduplicated finding", len(st.findings))
+	}
+	paths, ok := st.findings[0].Details["paths"].([]string)
+	if !ok || len(paths) != 2 || paths[0] != first || paths[1] != second {
+		t.Fatalf("aggregated paths = %#v", st.findings[0].Details["paths"])
 	}
 }

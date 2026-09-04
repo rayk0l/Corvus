@@ -118,6 +118,7 @@ func analyseCmdline(binName, cmdline, exePath string) []core.Finding {
 		f := core.NewFinding(moduleName, p.risk,
 			fmt.Sprintf("Suspicious cmdline (%s): %s", key, p.description),
 			fmt.Sprintf("'%s' invoked with pattern '%s'.", binName, p.description))
+		f.Kind = "process.suspicious_cmdline"
 		f.Confidence = 80
 		f.Details = map[string]any{
 			"process":   binName,
@@ -177,6 +178,9 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 		exePath, _ := p.Exe()
 
 		for _, f := range analyseCmdline(name, cmdline, exePath) {
+			if !cfg.IncludeSensitive {
+				f.Details["cmdline"] = "[redacted; rerun with --include-sensitive-evidence]"
+			}
 			k := binKey(name) + "|" + f.Details["pattern"].(string)
 			if dedup[k] {
 				continue

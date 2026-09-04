@@ -26,3 +26,16 @@ func TestInterfaceCompliance(t *testing.T) {
 		Heavy() bool
 	}
 }
+
+func TestWideBind(t *testing.T) {
+	for _, address := range []string{"", "0.0.0.0", "::", "[::]"} {
+		if !wideBind(address) {
+			t.Errorf("wideBind(%q) = false", address)
+		}
+	}
+	for _, address := range []string{"127.0.0.1", "::1", "192.168.1.10"} {
+		if wideBind(address) {
+			t.Errorf("wideBind(%q) = true", address)
+		}
+	}
+}
