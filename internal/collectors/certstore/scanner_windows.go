@@ -20,52 +20,18 @@ import (
 )
 
 var (
-	dllCrypt32 = windows.NewLazySystemDLL("crypt32.dll")
-	procOpenStore   = dllCrypt32.NewProc("CertOpenSystemStoreW")
-	procEnumCerts   = dllCrypt32.NewProc("CertEnumCertificatesInStore")
-	procGetName     = dllCrypt32.NewProc("CertGetNameStringW")
-	procCloseStore  = dllCrypt32.NewProc("CertCloseStore")
+	dllCrypt32  = windows.NewLazySystemDLL("crypt32.dll")
+	procGetName = dllCrypt32.NewProc("CertGetNameStringW")
 )
 
 const (
-	encodingPKCS7ASN = 0x00010001
+	encodingPKCS7ASN  = 0x00010001
 	nameSimpleDisplay = 4
 	nameIssuerFlag    = 0x1
 )
 
-type filetime struct{ Lo, Hi uint32 }
-
-func (f filetime) time() time.Time {
-	n := int64(uint64(f.Hi)<<32 | uint64(f.Lo))
-	return time.Unix((n/10_000_000)-11644473600, 0).UTC()
-}
-
-type blob struct {
-	Cb uint32
-	Pb *byte
-}
-
-type algID struct {
-	ObjID      *byte
-	Parameters blob
-}
-
-type certInfo struct {
-	Version   uint32
-	Serial    blob
-	SigAlg    algID
-	Issuer    blob
-	NotBefore filetime
-	NotAfter  filetime
-	Subject   blob
-}
-
-type certContext struct {
-	EncodingType uint32
-	Encoded      uintptr
-	EncodedLen   uint32
-	Info         *certInfo
-	Store        uintptr
+func filetimeToTime(f windows.Filetime) time.Time {
+	return time.Unix(0, f.Nanoseconds()).UTC()
 }
 
 func oidFrom(p *byte) string {
@@ -81,15 +47,15 @@ func oidFrom(p *byte) string {
 	return string(raw)
 }
 
-func nameFromBlob(b blob) string {
-	if b.Pb == nil || b.Cb == 0 {
+func nameFromBlob(b windows.CertNameBlob) string {
+	if b.Data == nil || b.Size == 0 {
 		return ""
 	}
-	data := unsafe.Slice((*uint16)(unsafe.Pointer(b.Pb)), b.Cb/2)
+	data := unsafe.Slice((*uint16)(unsafe.Pointer(b.Data)), b.Size/2)
 	return strings.TrimSpace(windows.UTF16ToString(data))
 }
 
-func certName(ctx *certContext, flags uint32) string {
+func certName(ctx *windows.CertContext, flags uint32) string {
 	const max = 512
 	buf := make([]uint16, max)
 	n, _, _ := procGetName.Call(
@@ -113,42 +79,41 @@ type storeCert struct {
 }
 
 func enumStore(store string) []storeCert {
-	h, _, _ := procOpenStore.Call(0, uintptr(unsafe.Pointer(utf16Ptr(store))))
-	if h == 0 {
+	h, err := windows.CertOpenSystemStore(0, utf16Ptr(store))
+	if err != nil || h == 0 {
 		return nil
 	}
-	defer procCloseStore.Call(h, 0)
+	defer windows.CertCloseStore(h, 0)
 
 	var out []storeCert
-	var prev uintptr
+	var prev *windows.CertContext
 	for {
-		p, _, _ := procEnumCerts.Call(h, prev)
-		if p == 0 {
+		ctx, err := windows.CertEnumCertificatesInStore(h, prev)
+		if err != nil || ctx == nil {
 			break
 		}
-		prev = p
-		ctx := (*certContext)(unsafe.Pointer(p))
-		if ctx.Info == nil {
+		prev = ctx
+		if ctx.CertInfo == nil {
 			continue
 		}
 		sc := storeCert{
 			subject:    certName(ctx, 0),
 			issuer:     certName(ctx, nameIssuerFlag),
-			notAfter:   ctx.Info.NotAfter.time(),
-			sigOID:     oidFrom(ctx.Info.SigAlg.ObjID),
-			selfSigned: equalBlob(ctx.Info.Subject, ctx.Info.Issuer),
+			notAfter:   filetimeToTime(ctx.CertInfo.NotAfter),
+			sigOID:     oidFrom(ctx.CertInfo.SignatureAlgorithm.ObjId),
+			selfSigned: equalBlob(ctx.CertInfo.Subject, ctx.CertInfo.Issuer),
 		}
 		out = append(out, sc)
 	}
 	return out
 }
 
-func equalBlob(a, b blob) bool {
-	if a.Cb != b.Cb || a.Pb == nil || b.Pb == nil {
+func equalBlob(a, b windows.CertNameBlob) bool {
+	if a.Size != b.Size || a.Data == nil || b.Data == nil {
 		return false
 	}
-	as := unsafe.Slice(a.Pb, a.Cb)
-	bs := unsafe.Slice(b.Pb, b.Cb)
+	as := unsafe.Slice(a.Data, a.Size)
+	bs := unsafe.Slice(b.Data, b.Size)
 	return string(as) == string(bs)
 }
 
@@ -163,7 +128,7 @@ func enterpriseCALabel(subject string) string {
 
 type Scanner struct{}
 
-func New() *Scanner { return &Scanner{} }
+func New() *Scanner             { return &Scanner{} }
 func (s *Scanner) Name() string { return moduleName }
 func (s *Scanner) Heavy() bool  { return false }
 
