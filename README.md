@@ -2,12 +2,8 @@
 
 **Portable endpoint threat detection for Windows, Linux and macOS.**
 Drop the folder on any machine, run as Administrator/root, get an HTML
-report with risk scoring and MITRE ATT&CK mapping. No installation, no
-agent, no internet required.
-
-> Go implementation of the original Python scanner
-> (preserved under `legacy-python/`). Same detection philosophy,
-> ~30× smaller binary, true cross-platform.
+report with a verdict, coverage, and MITRE ATT&CK mapping. No installation,
+no agent, no internet required.
 
 ## Quick Start
 
@@ -34,24 +30,16 @@ corvus-folder/
 ```
 
 Without sigpack all behavioural checks still run; IOC layers just have
-no data (a loud warning prints). Build: `go build -o corvus.exe ./cmd/corvus`
-(Go 1.24+, no cgo required).
+no data (a loud warning prints). See [Building Corvus](docs/operations/build.md)
+for Go 1.25 build and release entry points. Keep reports, keys, caches, and
+engineering evidence out of Git as described in
+[Local and Private Data](docs/operations/local-data.md).
 
-## Updating intel
+## Content packs
 
-`corvus.exe -update-iocs` refreshes sigpack/tp from free public feeds
-(abuse.ch, CISA KEV, community YARA, …). It also re-pins the
-`sigpack/tp/trusted_roots.txt` baseline (SHA-256 fingerprints of the
-Mozilla root bundle) that the Unix certstore-lite scanner checks PEM
-roots against. Two optional keyed feeds are
-enabled purely via environment variables — never config files:
-
-```
-set CORVUS_THREATFOX_KEY=...   # abuse.ch ThreatFox full export (zip)
-set CORVUS_PULSEDIVE_KEY=...   # Pulsedive high-risk IOC explore feed
-```
-
-Empty/unset → the feed is skipped with a notice and zero network calls.
+Corvus only consumes content from the local `sigpack/` directory. The scanner
+does not download or refresh IOC and YARA data. Production packaging requires
+a separately supplied, signed pack; the release artifact is not a source input.
 
 Signature revocation is offline-first and manual: optionally curate
 `sigpack/tp/revoked_certs.txt` (one SHA-1 signer thumbprint per line) —
