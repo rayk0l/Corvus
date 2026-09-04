@@ -2,12 +2,12 @@
 REM ============================================
 REM  Corvus build script
 REM
-REM  build.bat            -> plain build (no YARA, no cgo)
-REM  build.bat yara       -> full build with YARA engine
-REM  build.bat package    -> yara build + THOR-style release zip
+REM  scripts\build.bat            -> plain build (no YARA, no cgo)
+REM  scripts\build.bat yara       -> full build with YARA engine
+REM  scripts\build.bat package    -> yara build + THOR-style release zip
 REM                          (dist\corvus\: exe + sigpack + README + LICENSE,
 REM                           zipped as dist\corvus_win64_YYYYMMDD.zip)
-REM  build.bat package-all-> full matrix: win64 (YARA) + linux_amd64 +
+REM  scripts\build.bat package-all-> full matrix: win64 (YARA) + linux_amd64 +
 REM                          darwin_arm64 + darwin_amd64, one zip per OS
 REM                          (dist\corvus_<os>_<arch>_YYYYMMDD.zip)
 REM
@@ -20,7 +20,7 @@ REM    to another (WinLibs) toolchain -> :yara pins ucrt64 first on purpose.
 REM ============================================
 setlocal
 
-cd /d "%~dp0"
+cd /d "%~dp0.."
 set "GO=go"
 if not exist "%GO%" if exist "C:\Program Files\Go\bin\go.exe" set "GO=C:\Program Files\Go\bin\go.exe"
 echo [*] Using go: %GO%
