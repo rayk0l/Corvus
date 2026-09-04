@@ -25,12 +25,17 @@ set "GO=go"
 if not exist "%GO%" if exist "C:\Program Files\Go\bin\go.exe" set "GO=C:\Program Files\Go\bin\go.exe"
 echo [*] Using go: %GO%
 
+if "%CORVUS_VERSION%"=="" set "CORVUS_VERSION=dev"
+if "%CORVUS_BUILD_COMMIT%"=="" for /f %%i in ('git rev-parse --short HEAD 2^>nul') do set "CORVUS_BUILD_COMMIT=%%i"
+set "CORVUS_LDFLAGS=-s -w -X main.version=%CORVUS_VERSION% -X main.buildCommit=%CORVUS_BUILD_COMMIT%"
+if not "%CORVUS_SIGPACK_PUBLIC_KEY%"=="" set "CORVUS_LDFLAGS=%CORVUS_LDFLAGS% -X main.sigpackPublicKey=%CORVUS_SIGPACK_PUBLIC_KEY% -X main.requireSignedSigpack=true"
+
 if /i "%1"=="yara" goto :yara
 if /i "%1"=="package" goto :package
 if /i "%1"=="package-all" goto :package_all
 
 echo [*] Building Corvus (no YARA)...
-"%GO%" build -trimpath -ldflags "-s -w" -o corvus.exe ./cmd/corvus
+"%GO%" build -trimpath -ldflags "%CORVUS_LDFLAGS%" -o corvus.exe ./cmd/corvus
 goto :done
 
 :yara
@@ -38,6 +43,8 @@ call :yara_build
 goto :done
 
 :package
+call :verify_release_pack
+if errorlevel 1 exit /b 1
 call :yara_build
 if errorlevel 1 exit /b 1
 
@@ -75,6 +82,8 @@ goto :eof
 
 :package_all
 REM Full matrix: win64 (YARA) + linux_amd64 + darwin_arm64 + darwin_amd64.
+call :verify_release_pack
+if errorlevel 1 exit /b 1
 call :yara_build
 if errorlevel 1 exit /b 1
 call :stage_common dist\corvus_windows_amd64
@@ -117,7 +126,7 @@ set "GOARCH=%GOARCH_X%"
 set "CGO_ENABLED=0"
 echo [*] Cross-compiling %GOOS%/%GOARCH% ...
 call :stage_common dist\corvus_%T%
-"%GO%" build -trimpath -ldflags "-s -w" -o dist\corvus_%T%\corvus ./cmd/corvus
+"%GO%" build -trimpath -ldflags "%CORVUS_LDFLAGS%" -o dist\corvus_%T%\corvus ./cmd/corvus
 if errorlevel 1 ( endlocal & echo [!] Cross build FAILED for %T% & exit /b 1 )
 endlocal
 echo [+] Staged dist\corvus_%~1
@@ -141,8 +150,21 @@ echo [*] Building Corvus with YARA engine...
 set PATH=C:\msys64\ucrt64\bin;%PATH%
 set CGO_ENABLED=1
 set PKG_CONFIG_PATH=C:\devlibs\yara\lib\pkgconfig
-"%GO%" build -trimpath -ldflags "-s -w" -tags yara -o corvus.exe ./cmd/corvus
+"%GO%" build -trimpath -ldflags "%CORVUS_LDFLAGS%" -tags yara -o corvus.exe ./cmd/corvus
 goto :eof
+
+:verify_release_pack
+if "%CORVUS_SIGPACK_PUBLIC_KEY%"=="" (
+  echo [!] Release packaging requires CORVUS_SIGPACK_PUBLIC_KEY
+  exit /b 1
+)
+if not exist sigpack\manifest.sig (
+  echo [!] Release packaging requires sigpack\manifest.sig
+  exit /b 1
+)
+"%GO%" run ./cmd/sigpack -verify -dir sigpack -public-key "%CORVUS_SIGPACK_PUBLIC_KEY%"
+if errorlevel 1 exit /b 1
+exit /b 0
 
 :done
 if not errorlevel 1 if exist corvus.exe (
