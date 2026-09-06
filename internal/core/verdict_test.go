@@ -11,6 +11,7 @@ func TestAssessNeverCallsIncompleteScanClean(t *testing.T) {
 
 func TestAssessEvidenceWinsOverIncompleteCoverage(t *testing.T) {
 	critical := NewFinding("a", RiskCritical, "known malware", "hash match")
+	critical.EvidenceClass = EvidenceConfirmedIndicator
 	critical.Confidence = 98
 	got := Assess([]Result{
 		{Scanner: "a", Required: true, Status: StatusSuccess, Findings: []Finding{critical}},
@@ -26,8 +27,83 @@ func TestAssessExcludesUnsupportedCollectorsFromCoverage(t *testing.T) {
 		{Scanner: "supported", Required: true, Status: StatusSuccess},
 		{Scanner: "unsupported", Required: true, Status: StatusUnsupported},
 	}, true, false)
-	if got.Verdict != VerdictClean || !got.Complete || got.Coverage != 100 {
+	if got.Verdict != VerdictNoIndicators || !got.Complete || got.Coverage != 100 {
 		t.Fatalf("unexpected assessment: %+v", got)
+	}
+}
+
+func TestAssessPostureDoesNotBecomeThreatVerdict(t *testing.T) {
+	posture := NewFinding("security_config_scanner", RiskCritical, "Firewall disabled", "host firewall is disabled")
+	posture.Confidence = 100
+	got := Assess([]Result{{Scanner: "security_config_scanner", Required: true, Status: StatusSuccess, Findings: []Finding{posture}}}, true, false)
+	if got.Verdict != VerdictNoIndicators {
+		t.Fatalf("posture finding changed threat assessment: %+v", got)
+	}
+}
+
+func TestAssessLowConfidenceHeuristicDoesNotBecomeThreatVerdict(t *testing.T) {
+	heuristic := NewFinding("file_scanner", RiskHigh, "Packed executable", "packer sections present")
+	heuristic.Confidence = 55
+	got := Assess([]Result{{Scanner: "file_scanner", Required: true, Status: StatusSuccess, Findings: []Finding{heuristic}}}, true, false)
+	if got.Verdict != VerdictNoIndicators {
+		t.Fatalf("low-confidence heuristic changed threat assessment: %+v", got)
+	}
+}
+
+func TestAssessHighConfidenceBehaviorIsSuspicious(t *testing.T) {
+	behavior := NewFinding("process_scanner", RiskHigh, "Encoded PowerShell", "suspicious command line")
+	behavior.Confidence = 85
+	got := Assess([]Result{{Scanner: "process_scanner", Required: true, Status: StatusSuccess, Findings: []Finding{behavior}}}, true, false)
+	if got.Verdict != VerdictSuspiciousActivity {
+		t.Fatalf("expected suspicious activity, got %+v", got)
+	}
+}
+
+func TestAssessCriticalCorrelationCanBeLikelyCompromised(t *testing.T) {
+	chain := NewFinding("correlation_engine", RiskCritical, "Attack Chain: Active C2 Implant", "multiple independent signals")
+	chain.Confidence = 80
+	got := Assess([]Result{{Scanner: "correlation_engine", Status: StatusSuccess, Findings: []Finding{chain}}}, true, false)
+	if got.Verdict != VerdictLikelyCompromised {
+		t.Fatalf("expected likely compromised, got %+v", got)
+	}
+}
+
+func TestAssessEvidenceThresholdBoundaries(t *testing.T) {
+	tests := []struct {
+		name       string
+		module     string
+		class      EvidenceClass
+		risk       RiskLevel
+		confidence int
+		want       Verdict
+	}{
+		{name: "confirmed info below suspicious", module: "scanner", class: EvidenceConfirmedIndicator, risk: RiskInfo, confidence: 59, want: VerdictNoIndicators},
+		{name: "confirmed info at suspicious", module: "scanner", class: EvidenceConfirmedIndicator, risk: RiskInfo, confidence: 60, want: VerdictSuspiciousActivity},
+		{name: "confirmed critical below compromised", module: "scanner", class: EvidenceConfirmedIndicator, risk: RiskCritical, confidence: 89, want: VerdictLikelyCompromised},
+		{name: "confirmed critical at compromised", module: "scanner", class: EvidenceConfirmedIndicator, risk: RiskCritical, confidence: 90, want: VerdictCompromised},
+		{name: "confirmed high below likely", module: "scanner", class: EvidenceConfirmedIndicator, risk: RiskHigh, confidence: 79, want: VerdictSuspiciousActivity},
+		{name: "confirmed high at likely", module: "scanner", class: EvidenceConfirmedIndicator, risk: RiskHigh, confidence: 80, want: VerdictLikelyCompromised},
+		{name: "standalone malicious critical below likely", module: "scanner", class: EvidenceMaliciousBehavior, risk: RiskCritical, confidence: 89, want: VerdictSuspiciousActivity},
+		{name: "standalone malicious critical at likely", module: "scanner", class: EvidenceMaliciousBehavior, risk: RiskCritical, confidence: 90, want: VerdictLikelyCompromised},
+		{name: "malicious high below suspicious", module: "scanner", class: EvidenceMaliciousBehavior, risk: RiskHigh, confidence: 69, want: VerdictNoIndicators},
+		{name: "malicious high at suspicious", module: "scanner", class: EvidenceMaliciousBehavior, risk: RiskHigh, confidence: 70, want: VerdictSuspiciousActivity},
+		{name: "correlation critical below likely", module: "correlation_engine", class: EvidenceMaliciousBehavior, risk: RiskCritical, confidence: 79, want: VerdictSuspiciousActivity},
+		{name: "correlation critical at likely", module: "correlation_engine", class: EvidenceMaliciousBehavior, risk: RiskCritical, confidence: 80, want: VerdictLikelyCompromised},
+		{name: "forensic high below suspicious", module: "scanner", class: EvidenceForensicTrace, risk: RiskHigh, confidence: 74, want: VerdictNoIndicators},
+		{name: "forensic high at suspicious", module: "scanner", class: EvidenceForensicTrace, risk: RiskHigh, confidence: 75, want: VerdictSuspiciousActivity},
+		{name: "malicious info remains non-assessment-bearing", module: "scanner", class: EvidenceMaliciousBehavior, risk: RiskInfo, confidence: 100, want: VerdictNoIndicators},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			finding := NewFinding(tt.module, tt.risk, "boundary finding", "threshold test")
+			finding.EvidenceClass = tt.class
+			finding.Confidence = tt.confidence
+			got := Assess([]Result{{Scanner: tt.module, Status: StatusSuccess, Findings: []Finding{finding}}}, true, false)
+			if got.Verdict != tt.want {
+				t.Fatalf("Assess() verdict = %s, want %s", got.Verdict, tt.want)
+			}
+		})
 	}
 }
 

@@ -124,6 +124,7 @@ func analyseExtension(browserName, extID, extPath string, m manifest) []core.Fin
 		f := core.NewFinding(moduleName, core.RiskCritical,
 			fmt.Sprintf("Known malicious extension: %s", name),
 			fmt.Sprintf("Extension '%s' (%s) is on the malicious list.", name, extID))
+		f.EvidenceClass = core.EvidenceConfirmedIndicator
 		f.Confidence = 95
 		f.Details = map[string]any{
 			"extension_id": extID, "browser": browserName, "path": extPath}

@@ -10,7 +10,7 @@ const htmlBody = `<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="data:image/x-icon;base64,{{.IconURI}}">
-<title>Corvus Report — {{.R.Hostname}}</title>
+<title>Corvus First Response Report — {{.R.Hostname}}</title>
 <style>{{.FontCSS}}` + cssBlock + `</style>
 </head>
 <body>
@@ -21,7 +21,7 @@ const htmlBody = `<!DOCTYPE html>
   <div class="brand">
     <h1><img class="mark" src="data:image/x-icon;base64,{{.IconURI}}"
          alt="Corvus" width="44" height="44">
-      Corvus Endpoint Report</h1>
+      Corvus First Response Report</h1>
     <div class="meta">{{.R.Hostname}} · {{.R.GOOS}} ·
       scan {{.R.ScanTime.Format "2006-01-02 15:04 UTC"}} ·
       <span class="bbadge">0101</span> ·
@@ -39,10 +39,10 @@ const htmlBody = `<!DOCTYPE html>
 </header>
 
 <div class="cards">
-  <div class="card critical"><b>{{.Critical}}</b><span>Critical</span></div>
-  <div class="card high"><b>{{.High}}</b><span>High</span></div>
-  <div class="card medium"><b>{{.Medium}}</b><span>Medium</span></div>
-  <div class="card info"><b>{{.Info}}</b><span>Informational</span></div>
+  <div class="card critical"><b>{{.Confirmed}}</b><span>Confirmed indicators</span></div>
+  <div class="card high"><b>{{.Behavior}}</b><span>Malicious behaviors</span></div>
+  <div class="card medium"><b>{{.Trace}}</b><span>Forensic traces</span></div>
+  <div class="card info"><b>{{.Supporting}}</b><span>Supporting observations</span></div>
 </div>
 
 <section aria-label="Collector coverage">
@@ -68,8 +68,8 @@ const htmlBody = `<!DOCTYPE html>
 </section>
 {{end}}
 
-<section aria-label="Findings by collector">
-  <h2>Findings by collector</h2>
+<section aria-label="Evidence and observations by collector">
+  <h2>Evidence and observations by collector</h2>
   <div class="controls">
     <input type="search" id="q" placeholder="Search findings…"
            aria-label="Search findings">
@@ -100,6 +100,7 @@ const htmlBody = `<!DOCTYPE html>
       <summary>
         <span class="fchev">&#9654;</span>
         <span class="badge {{.Risk.String}}">{{.Risk.String}}</span>
+        <span class="eclass">{{.EvidenceClass.Label}}</span>
         <span class="ftitle">{{.Title}}</span>
         <span class="fconf">conf {{.Confidence}}</span>
       </summary>
@@ -128,12 +129,12 @@ const htmlBody = `<!DOCTYPE html>
   </details>
   {{else}}
   <details class="modgroup" open>
-    {{if eq .R.Verdict "CLEAN"}}
-    <summary><span class="gname">All clear</span></summary>
-    <div class="empty">&#10003; No suspicious findings were detected by the completed scan.</div>
+    {{if eq .R.Verdict "NO_INDICATORS_DETECTED"}}
+    <summary><span class="gname">No threat indicators detected</span></summary>
+    <div class="empty">The completed scan found no evidence strong enough to indicate compromise. This is not a guarantee that the endpoint is clean.</div>
     {{else}}
-    <summary><span class="gname">No reportable findings</span></summary>
-    <div class="empty">The scan was incomplete. Absence of findings is not evidence that the system is clean.</div>
+    <summary><span class="gname">No reportable threat evidence</span></summary>
+    <div class="empty">The scan was incomplete. Absence of findings is not evidence that the endpoint is uncompromised.</div>
     {{end}}
   </details>
   {{end}}

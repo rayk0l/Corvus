@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/rayk0l/corvus/internal/core"
 )
 
 const sampleAuth = `Jan 14 02:11:23 srv sshd[19011]: Failed password for invalid user admin from 203.0.113.7 port 41002 ssh2
@@ -96,4 +98,23 @@ func TestSummarizeAndFindings(t *testing.T) {
 			t.Errorf("missing finding %q in %q", want, joined)
 		}
 	}
+
+	assertClassByTitlePrefix(t, fs, "Successful login after failed attempts", core.EvidenceMaliciousBehavior)
+	assertClassByTitlePrefix(t, fs, "Brute-force pattern", core.EvidenceForensicTrace)
+	assertClassByTitlePrefix(t, fs, "sudo policy violations", core.EvidenceForensicTrace)
+	assertClassByTitlePrefix(t, fs, "Privileged sessions opened", core.EvidenceContext)
+
+}
+
+func assertClassByTitlePrefix(t *testing.T, findings []core.Finding, prefix string, want core.EvidenceClass) {
+	t.Helper()
+	for _, f := range findings {
+		if strings.HasPrefix(f.Title, prefix) {
+			if f.EvidenceClass != want {
+				t.Fatalf("finding %q evidence class = %s, want %s", f.Title, f.EvidenceClass, want)
+			}
+			return
+		}
+	}
+	t.Fatalf("finding with title prefix %q not found", prefix)
 }

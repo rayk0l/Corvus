@@ -190,6 +190,7 @@ func BuildAuthFindings(s *AuthSummary) []core.Finding {
 			"Successful login after failed attempts from same IP",
 			fmt.Sprintf("%s had %d failure(s) then authenticated as %q — possible successful brute-force.",
 				st.IP, st.Count, st.Accept))
+		f.EvidenceClass = core.EvidenceMaliciousBehavior
 		f.Confidence = 80
 		f.MitreID = "T1110"
 		f.Details = map[string]any{
@@ -208,6 +209,7 @@ func BuildAuthFindings(s *AuthSummary) []core.Finding {
 		f := core.NewFinding(moduleName, risk,
 			fmt.Sprintf("Brute-force pattern from %s", st.IP),
 			fmt.Sprintf("%d failed authentication attempt(s).", st.Count))
+		f.EvidenceClass = core.EvidenceForensicTrace
 		f.Confidence = 85
 		f.MitreID = "T1110"
 		f.Details = map[string]any{
@@ -223,6 +225,7 @@ func BuildAuthFindings(s *AuthSummary) []core.Finding {
 			fmt.Sprintf("sudo policy violations: %d event(s)", violations),
 			fmt.Sprintf("%d NOT-in-sudoers denial(s), %d authentication failure(s).",
 				s.sudoDenied, s.sudoAuthFail))
+		f.EvidenceClass = core.EvidenceForensicTrace
 		f.Confidence = 75
 		f.MitreID = "T1548.003"
 		f.Details = map[string]any{

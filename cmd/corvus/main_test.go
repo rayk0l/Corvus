@@ -7,7 +7,19 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/rayk0l/corvus/internal/core"
 )
+
+func TestPrintFindingIncludesEvidenceClass(t *testing.T) {
+	f := core.NewFinding("process_scanner", core.RiskHigh, "Encoded PowerShell", "test")
+	f.Confidence = 80
+	var out bytes.Buffer
+	printFindingTo(&out, f)
+	if !strings.Contains(out.String(), "[Malicious behavior]") {
+		t.Fatalf("output omitted evidence class: %q", out.String())
+	}
+}
 
 func TestUnknownModuleFailsBeforeScanning(t *testing.T) {
 	var out, errOut bytes.Buffer
@@ -94,6 +106,9 @@ func TestTimeoutIsIncompleteNotUserCancellation(t *testing.T) {
 	}, &out, &errOut)
 	if code != 2 {
 		t.Fatalf("exit=%d, want incomplete exit 2; stderr=%q", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "Assessment:") || strings.Contains(out.String(), "Verdict:") {
+		t.Fatalf("final output did not use assessment terminology: %q", out.String())
 	}
 	paths, err := filepath.Glob(filepath.Join(outDir, "corvus_report_*.json"))
 	if err != nil || len(paths) != 1 {

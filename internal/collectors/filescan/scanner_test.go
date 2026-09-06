@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/rayk0l/corvus/internal/core"
 )
 
 // makePE builds a minimal-but-valid PE for parser tests.
@@ -192,6 +194,9 @@ func TestDuplicateHashAggregatesPaths(t *testing.T) {
 	st.scanFile(second, ".bin")
 	if len(st.findings) != 1 {
 		t.Fatalf("got %d findings, want one deduplicated finding", len(st.findings))
+	}
+	if st.findings[0].EvidenceClass != core.EvidenceConfirmedIndicator {
+		t.Fatalf("evidence class=%s want %s", st.findings[0].EvidenceClass, core.EvidenceConfirmedIndicator)
 	}
 	paths, ok := st.findings[0].Details["paths"].([]string)
 	if !ok || len(paths) != 2 || paths[0] != first || paths[1] != second {

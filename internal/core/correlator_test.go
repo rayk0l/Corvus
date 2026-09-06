@@ -70,3 +70,31 @@ func TestCorrelateEmpty(t *testing.T) {
 		t.Errorf("empty input should yield no chains")
 	}
 }
+
+func TestCorrelateDoesNotTreatCredentialExposureAsCredentialTheft(t *testing.T) {
+	cred := NewFinding("credential_scanner", RiskHigh, "SSH private key present", "existence only")
+	cred.Confidence = 70
+	net := NewFinding("network_scanner", RiskHigh, "Suspicious outbound connection", "behavioral network signal")
+	net.Confidence = 85
+
+	for _, got := range Correlate([]Finding{cred, net}) {
+		if got.Risk == RiskCritical || got.Title == "Attack Chain: Credential Theft + Suspicious Network" {
+			t.Fatalf("credential exposure was promoted into unsupported theft chain: %+v", got)
+		}
+	}
+}
+
+func TestCorrelateDoesNotPromoteGenericPackerPlusNetwork(t *testing.T) {
+	packed := NewFinding("file_scanner", RiskHigh, "Packed executable", "packer section")
+	packed.Kind = "file.packed"
+	packed.Confidence = 55
+	net := NewFinding("network_scanner", RiskMedium, "User-path process with network", "unsigned user-path process")
+	net.Kind = "network.user_path_connection"
+	net.Confidence = 55
+
+	for _, got := range Correlate([]Finding{packed, net}) {
+		if got.Title == "Attack Chain: Packed Binary + Network Activity" {
+			t.Fatalf("weak heuristic pair was promoted into attack chain: %+v", got)
+		}
+	}
+}

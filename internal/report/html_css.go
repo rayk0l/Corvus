@@ -182,6 +182,8 @@ section>details.modgroup:nth-of-type(12){animation-delay:.70s}
   border:1px solid rgba(210,153,34,.35)}
 .badge.INFO{background:rgba(88,166,255,.13);color:var(--info);
   border:1px solid rgba(88,166,255,.35)}
+.eclass{flex:none;color:var(--muted);font-size:11.5px;font-family:var(--font-mono);
+  border:1px solid var(--border);border-radius:999px;padding:2px 8px}
 .ftitle{font-size:14.5px}
 .fconf{margin-left:auto;color:var(--muted);font-size:12.5px;white-space:nowrap;
   font-family:var(--font-mono)}
@@ -204,6 +206,12 @@ footer{color:var(--muted);font-size:13.5px;border-top:1px solid var(--border);
   margin-top:36px;padding-top:16px;display:flex;justify-content:space-between;
   flex-wrap:wrap;gap:8px}
 .empty{padding:26px;text-align:center;color:var(--muted)}
+
+@media (max-width:480px){
+  .fcard>summary{align-items:flex-start;flex-wrap:wrap}
+  .ftitle{flex:1 0 100%}
+  .fconf{margin-left:0}
+}
 
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation:none!important;transition:none!important}

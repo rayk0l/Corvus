@@ -72,16 +72,17 @@ func (r RiskLevel) Deduction() int {
 //   - MitreID lives here, NOT on the Scanner interface: one collector can
 //     emit findings spanning multiple techniques (e.g. T1027.002 + T1204.002).
 type Finding struct {
-	Module      string         `json:"module"`
-	Kind        string         `json:"kind"`
-	Risk        RiskLevel      `json:"risk"`
-	Title       string         `json:"title"`
-	Description string         `json:"description"`
-	Confidence  int            `json:"confidence"`
-	Details     map[string]any `json:"details,omitempty"`
-	MitreID     string         `json:"mitre_id,omitempty"`
-	Remediation string         `json:"remediation,omitempty"`
-	DetectedAt  time.Time      `json:"detected_at"`
+	Module        string         `json:"module"`
+	Kind          string         `json:"kind"`
+	EvidenceClass EvidenceClass  `json:"evidence_class"`
+	Risk          RiskLevel      `json:"risk"`
+	Title         string         `json:"title"`
+	Description   string         `json:"description"`
+	Confidence    int            `json:"confidence"`
+	Details       map[string]any `json:"details,omitempty"`
+	MitreID       string         `json:"mitre_id,omitempty"`
+	Remediation   string         `json:"remediation,omitempty"`
+	DetectedAt    time.Time      `json:"detected_at"`
 }
 
 // MarshalJSON renders the risk as its human-readable name.
@@ -114,13 +115,20 @@ func (r *RiskLevel) UnmarshalJSON(data []byte) error {
 
 // NewFinding returns a Finding stamped with the current UTC time.
 func NewFinding(module string, risk RiskLevel, title, description string) Finding {
+	evidenceClass := DefaultEvidenceClass(module)
+	if risk == RiskInfo {
+		// INFO findings are audit/context by default. A detector that needs a
+		// stronger semantic class must opt in explicitly.
+		evidenceClass = EvidenceContext
+	}
 	return Finding{
-		Module:      module,
-		Kind:        module + ".finding",
-		Risk:        risk,
-		Title:       title,
-		Description: description,
-		DetectedAt:  time.Now().UTC(),
+		Module:        module,
+		Kind:          module + ".finding",
+		EvidenceClass: evidenceClass,
+		Risk:          risk,
+		Title:         title,
+		Description:   description,
+		DetectedAt:    time.Now().UTC(),
 	}
 }
 
@@ -133,6 +141,9 @@ func (f Finding) Validate() error {
 	}
 	if f.Kind == "" {
 		missing = append(missing, "kind")
+	}
+	if !f.EvidenceClass.Valid() {
+		missing = append(missing, fmt.Sprintf("evidence_class=%q invalid", f.EvidenceClass))
 	}
 	if f.Title == "" {
 		missing = append(missing, "title")

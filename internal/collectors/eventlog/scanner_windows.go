@@ -42,10 +42,16 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 func mkF(risk core.RiskLevel, title, desc, mitre string, details map[string]any) core.Finding {
 	f := core.NewFinding(moduleName, risk, title, desc)
 	switch details["event_id"] {
-	case 7045:
-		f.Kind = "eventlog.service_installed"
+	case 4625, 4720, 7045:
+		f.EvidenceClass = core.EvidenceForensicTrace
+	case 4732:
+		f.EvidenceClass = core.EvidenceAnomaly
 	case 104, 1102:
 		f.Kind = "eventlog.log_cleared"
+		f.EvidenceClass = core.EvidenceMaliciousBehavior
+	}
+	if details["event_id"] == 7045 {
+		f.Kind = "eventlog.service_installed"
 	}
 	f.Confidence = 75
 	f.Details = details
@@ -149,7 +155,7 @@ func (s *Scanner) scanSystemLog(ctx context.Context) []core.Finding {
 				risk = core.RiskHigh
 				note = " — binary path is user-writable!"
 			}
-			out = append(out, mkF(risk,
+			f := mkF(risk,
 				fmt.Sprintf("New service installed: %s", name),
 				fmt.Sprintf("Service '%s' (%s) installed in the last 7 days%s.",
 					name, path, note),
@@ -157,7 +163,13 @@ func (s *Scanner) scanSystemLog(ctx context.Context) []core.Finding {
 				map[string]any{
 					"event_id": 7045, "service": name,
 					"image_path": path, "when": e.Time,
-				}))
+				})
+			if risk == core.RiskHigh {
+				// A service installation becomes threat-bearing only when the
+				// executable path adds materially suspicious context.
+				f.EvidenceClass = core.EvidenceMaliciousBehavior
+			}
+			out = append(out, f)
 		}
 	}
 
@@ -224,11 +236,16 @@ func (s *Scanner) scanPowerShellLog(ctx context.Context, includeSensitive bool) 
 		if includeSensitive {
 			desc += " Sample: " + truncate(sample, 200)
 		}
-		out = append(out, mkF(core.RiskMedium,
+		f := mkF(core.RiskMedium,
 			fmt.Sprintf("Suspicious PowerShell script blocks logged (%d)", total),
 			desc,
 			"T1059.001",
-			map[string]any{"matched_tokens": counts, "total_blocks": total}))
+			map[string]any{"matched_tokens": counts, "total_blocks": total})
+		// The current token matcher is intentionally treated as a trace,
+		// not standalone compromise evidence, until token-specific rules are
+		// calibrated against benign administrative PowerShell.
+		f.EvidenceClass = core.EvidenceForensicTrace
+		out = append(out, f)
 	}
 	return out
 }

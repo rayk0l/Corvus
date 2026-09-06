@@ -44,7 +44,7 @@ type Report struct {
 // New returns an empty report with sane defaults.
 func New(version, goos, hostname string) *Report {
 	return &Report{
-		SchemaVersion: "2.0",
+		SchemaVersion: "3.0",
 		Scanner:       "corvus",
 		Version:       version,
 		GOOS:          goos,

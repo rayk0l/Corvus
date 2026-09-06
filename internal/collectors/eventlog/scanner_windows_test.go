@@ -3,8 +3,11 @@
 package eventlog
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/rayk0l/corvus/internal/core"
 )
 
 // Fixture mirrors real wevtutil /f:xml output shape.
@@ -57,5 +60,28 @@ func TestInterfaceCompliance(t *testing.T) {
 	var s Scanner
 	if s.Name() != moduleName || s.Heavy() {
 		t.Error("scanner metadata wrong")
+	}
+}
+
+func TestEventEvidenceClassification(t *testing.T) {
+	tests := []struct {
+		eventID int
+		want    core.EvidenceClass
+	}{
+		{eventID: 4625, want: core.EvidenceForensicTrace},
+		{eventID: 4720, want: core.EvidenceForensicTrace},
+		{eventID: 4732, want: core.EvidenceAnomaly},
+		{eventID: 7045, want: core.EvidenceForensicTrace},
+		{eventID: 104, want: core.EvidenceMaliciousBehavior},
+		{eventID: 1102, want: core.EvidenceMaliciousBehavior},
+	}
+
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("event_%d", tt.eventID), func(t *testing.T) {
+			f := mkF(core.RiskHigh, "test", "test", "", map[string]any{"event_id": tt.eventID})
+			if f.EvidenceClass != tt.want {
+				t.Fatalf("event %d evidence class = %s, want %s", tt.eventID, f.EvidenceClass, tt.want)
+			}
+		})
 	}
 }

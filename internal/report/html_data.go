@@ -22,12 +22,16 @@ type findingView struct {
 }
 
 type moduleGroup struct {
-	Name     string
-	Critical int
-	High     int
-	Medium   int
-	Info     int
-	Findings []findingView
+	Name       string
+	Confirmed  int
+	Behavior   int
+	Trace      int
+	Supporting int
+	Critical   int
+	High       int
+	Medium     int
+	Info       int
+	Findings   []findingView
 }
 
 type mitreStat struct {
@@ -38,10 +42,10 @@ type mitreStat struct {
 
 type htmlData struct {
 	R            *Report
-	Critical     int
-	High         int
-	Medium       int
-	Info         int
+	Confirmed    int
+	Behavior     int
+	Trace        int
+	Supporting   int
 	Groups       []moduleGroup
 	Mitres       []mitreStat
 	VerdictClass string
@@ -53,10 +57,12 @@ type htmlData struct {
 
 func verdictStyle(verdict core.Verdict) (class, label string) {
 	switch verdict {
-	case core.VerdictClean:
-		return "ok", "Clean"
-	case core.VerdictSuspicious:
-		return "warn", "Suspicious"
+	case core.VerdictNoIndicators:
+		return "ok", "No indicators"
+	case core.VerdictSuspiciousActivity:
+		return "warn", "Suspicious activity"
+	case core.VerdictLikelyCompromised:
+		return "crit", "Likely compromised"
 	case core.VerdictCompromised:
 		return "crit", "Compromised"
 	default:
@@ -73,8 +79,10 @@ func buildData(r *Report) *htmlData {
 	}
 	groupMap := map[string]*moduleGroup{}
 	mitreMap := map[string]int{}
+	findings := append([]core.Finding(nil), r.Findings...)
+	core.SortFindings(findings)
 
-	for _, f := range r.Findings {
+	for _, f := range findings {
 		bump := func(g *moduleGroup) {
 			switch f.Risk {
 			case core.RiskCritical:
@@ -87,15 +95,15 @@ func buildData(r *Report) *htmlData {
 				g.Info++
 			}
 		}
-		switch f.Risk {
-		case core.RiskCritical:
-			d.Critical++
-		case core.RiskHigh:
-			d.High++
-		case core.RiskMedium:
-			d.Medium++
+		switch f.EvidenceClass {
+		case core.EvidenceConfirmedIndicator:
+			d.Confirmed++
+		case core.EvidenceMaliciousBehavior:
+			d.Behavior++
+		case core.EvidenceForensicTrace:
+			d.Trace++
 		default:
-			d.Info++
+			d.Supporting++
 		}
 
 		g, ok := groupMap[f.Module]
@@ -104,6 +112,16 @@ func buildData(r *Report) *htmlData {
 			groupMap[f.Module] = g
 		}
 		bump(g)
+		switch f.EvidenceClass {
+		case core.EvidenceConfirmedIndicator:
+			g.Confirmed++
+		case core.EvidenceMaliciousBehavior:
+			g.Behavior++
+		case core.EvidenceForensicTrace:
+			g.Trace++
+		default:
+			g.Supporting++
+		}
 
 		view := findingView{Finding: f}
 		keys := make([]string, 0, len(f.Details))
@@ -129,18 +147,25 @@ func buildData(r *Report) *htmlData {
 	}
 
 	for _, g := range groupMap {
-		sort.SliceStable(g.Findings, func(i, j int) bool {
-			return int(g.Findings[i].Risk) < int(g.Findings[j].Risk)
-		})
 		d.Groups = append(d.Groups, *g)
 	}
 	sort.Slice(d.Groups, func(i, j int) bool {
-		wi := d.Groups[i].Critical*1000 + d.Groups[i].High*100 + d.Groups[i].Medium*10 + d.Groups[i].Info
-		wj := d.Groups[j].Critical*1000 + d.Groups[j].High*100 + d.Groups[j].Medium*10 + d.Groups[j].Info
-		if wi != wj {
-			return wi > wj // most severe module first
+		gi, gj := d.Groups[i], d.Groups[j]
+		for _, counts := range [][2]int{
+			{gi.Confirmed, gj.Confirmed},
+			{gi.Behavior, gj.Behavior},
+			{gi.Trace, gj.Trace},
+			{gi.Supporting, gj.Supporting},
+			{gi.Critical, gj.Critical},
+			{gi.High, gj.High},
+			{gi.Medium, gj.Medium},
+			{gi.Info, gj.Info},
+		} {
+			if counts[0] != counts[1] {
+				return counts[0] > counts[1]
+			}
 		}
-		return d.Groups[i].Name < d.Groups[j].Name
+		return gi.Name < gj.Name
 	})
 
 	for id, c := range mitreMap {

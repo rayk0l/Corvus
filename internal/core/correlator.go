@@ -38,16 +38,6 @@ var correlationRules = []correlationRule{
 		},
 	},
 	{
-		Name:        "Credential Theft + Suspicious Network",
-		Description: "Exposed credentials detected alongside suspicious outbound activity — credentials may be exfiltrated.",
-		MitreID:     "T1005",
-		Risk:        RiskCritical,
-		Conds: []cond{
-			{Module: "credential_scanner", HasRiskMin: true, RiskMin: RiskMedium},
-			{Module: "network_scanner", HasRiskMin: true, RiskMin: RiskHigh},
-		},
-	},
-	{
 		Name:        "Defense Evasion Chain",
 		Description: "Security logging was cleared AND Windows Defender monitoring tampered with — attackers blind defenses before payloads.",
 		MitreID:     "T1562.001",
@@ -55,16 +45,6 @@ var correlationRules = []correlationRule{
 		Conds: []cond{
 			{Module: "eventlog_scanner", Kind: "eventlog.log_cleared"},
 			{Module: "security_config_scanner", Kind: "security.control_disabled"},
-		},
-	},
-	{
-		Name:        "Packed Binary + Network Activity",
-		Description: "A packed executable present alongside suspicious connections — strong malware indicator.",
-		MitreID:     "T1027.002",
-		Risk:        RiskHigh,
-		Conds: []cond{
-			{Module: "file_scanner", Kind: "file.packed"},
-			{Module: "network_scanner", HasRiskMin: true, RiskMin: RiskMedium},
 		},
 	},
 	{

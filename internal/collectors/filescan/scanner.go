@@ -344,6 +344,7 @@ func (st *scanState) scanFile(path, ext string) {
 			f := core.NewFinding(moduleName, core.RiskCritical,
 				"Malicious file detected: "+filepath.Base(path),
 				"File hash matches known malware signature.")
+			f.EvidenceClass = core.EvidenceConfirmedIndicator
 			f.Confidence = 98
 			f.Details = map[string]any{
 				"path": path, "sha256": sumHex,

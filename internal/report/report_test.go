@@ -14,11 +14,13 @@ func sampleReport() *Report {
 	r := New("test", "windows", "TESTBOX")
 	r.ScanID = "0123456789abcdef0123456789abcdef"
 	r.Profile = "standard"
-	r.Verdict = core.VerdictSuspicious
+	r.Verdict = core.VerdictSuspiciousActivity
 	r.Coverage = 72
+	confirmed := mk("file_scanner", core.RiskCritical, "Malicious file: x.exe", "T1204.002")
+	confirmed.EvidenceClass = core.EvidenceConfirmedIndicator
 	r.Findings = []core.Finding{
-		mk("file_scanner", core.RiskCritical, "Malicious file: x.exe", "T1204.002"),
-		mk("ports_scanner", core.RiskHigh, "Backdoor port 4444 open", "T1571"),
+		confirmed,
+		mk("port_scanner", core.RiskHigh, "Backdoor port 4444 open", "T1571"),
 		mk("process_scanner", core.RiskMedium, "Encoded PowerShell command", "T1059.001"),
 		mk("hosts_scanner", core.RiskInfo, "Ad-blocking hosts file", ""),
 	}
@@ -44,8 +46,10 @@ func TestWriteHTMLSmoke(t *testing.T) {
 	html := string(data)
 
 	for _, marker := range []string{
-		"Corvus Endpoint Report",
+		"Corvus First Response Report",
 		`data-risk="CRITICAL"`,
+		"Confirmed indicator",
+		"Malicious behavior",
 		"Backdoor port 4444 open",
 		"T1204.002",
 		`stroke-dasharray="235`, // 72/100 * 326.7 ≈ 235.2 → %.0f → 235
@@ -68,6 +72,28 @@ func TestWriteHTMLSmoke(t *testing.T) {
 	}
 	if strings.Contains(html, "<no value>") || strings.Contains(html, "{{") {
 		t.Error("template leak detected")
+	}
+}
+
+func TestHTMLIncludesNarrowFindingSummaryLayout(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "narrow.html")
+	if err := sampleReport().WriteHTML(p); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(raw)
+	for _, marker := range []string{
+		"@media (max-width:480px){",
+		".fcard>summary{align-items:flex-start;flex-wrap:wrap}",
+		".ftitle{flex:1 0 100%}",
+		".fconf{margin-left:0}",
+	} {
+		if !strings.Contains(html, marker) {
+			t.Errorf("rendered HTML missing narrow-layout rule %q", marker)
+		}
 	}
 }
 
@@ -108,21 +134,27 @@ func TestDisplayFontEmbedded(t *testing.T) {
 }
 
 func TestVerdictStyle(t *testing.T) {
-	cases := map[core.Verdict]string{
-		core.VerdictClean: "ok", core.VerdictInconclusive: "good",
-		core.VerdictSuspicious: "warn", core.VerdictCompromised: "crit",
+	cases := map[core.Verdict]struct {
+		class string
+		label string
+	}{
+		core.VerdictNoIndicators:       {class: "ok", label: "No indicators"},
+		core.VerdictSuspiciousActivity: {class: "warn", label: "Suspicious activity"},
+		core.VerdictLikelyCompromised:  {class: "crit", label: "Likely compromised"},
+		core.VerdictCompromised:        {class: "crit", label: "Compromised"},
+		core.VerdictInconclusive:       {class: "good", label: "Inconclusive"},
 	}
 	for verdict, want := range cases {
-		if cls, _ := verdictStyle(verdict); cls != want {
-			t.Errorf("verdictStyle(%s)=%s want %s", verdict, cls, want)
+		if class, label := verdictStyle(verdict); class != want.class || label != want.label {
+			t.Errorf("verdictStyle(%s)=(%q, %q), want (%q, %q)", verdict, class, label, want.class, want.label)
 		}
 	}
 }
 
 func TestBuildDataAggregation(t *testing.T) {
 	d := buildData(sampleReport())
-	if d.Critical != 1 || d.High != 1 || d.Medium != 1 || d.Info != 1 {
-		t.Errorf("risk counts wrong: %+v", d)
+	if d.Confirmed != 1 || d.Behavior != 1 || d.Trace != 0 || d.Supporting != 2 {
+		t.Errorf("evidence counts wrong: %+v", d)
 	}
 	if len(d.Groups) != 4 {
 		t.Errorf("want 4 module groups, got %d", len(d.Groups))
@@ -135,6 +167,60 @@ func TestBuildDataAggregation(t *testing.T) {
 	}
 }
 
+func TestBuildDataOrdersFindingsByEvidenceWithinModule(t *testing.T) {
+	r := New("test", "windows", "TESTBOX")
+	anomaly := mk("same_module", core.RiskHigh, "High anomaly", "")
+	anomaly.EvidenceClass = core.EvidenceAnomaly
+	trace := mk("same_module", core.RiskMedium, "Medium forensic trace", "")
+	trace.EvidenceClass = core.EvidenceForensicTrace
+	r.Findings = []core.Finding{anomaly, trace}
+
+	d := buildData(r)
+	if len(d.Groups) != 1 || len(d.Groups[0].Findings) != 2 {
+		t.Fatalf("groups = %+v, want one group with two findings", d.Groups)
+	}
+	if got := d.Groups[0].Findings; got[0].Title != "Medium forensic trace" || got[1].Title != "High anomaly" {
+		t.Fatalf("finding order = [%q, %q], want forensic trace before anomaly", got[0].Title, got[1].Title)
+	}
+}
+
+func TestBuildDataOrdersGroupsLexicographicallyByEvidenceCounts(t *testing.T) {
+	tests := []struct {
+		name           string
+		preferredClass core.EvidenceClass
+		lowerClass     core.EvidenceClass
+	}{
+		{
+			name:           "one confirmed indicator before ten malicious behaviors",
+			preferredClass: core.EvidenceConfirmedIndicator,
+			lowerClass:     core.EvidenceMaliciousBehavior,
+		},
+		{
+			name:           "one malicious behavior before ten forensic traces",
+			preferredClass: core.EvidenceMaliciousBehavior,
+			lowerClass:     core.EvidenceForensicTrace,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := New("test", "windows", "TESTBOX")
+			preferred := mk("preferred", core.RiskInfo, "Preferred evidence", "")
+			preferred.EvidenceClass = tt.preferredClass
+			r.Findings = append(r.Findings, preferred)
+			for i := 0; i < 10; i++ {
+				lower := mk("lower", core.RiskCritical, "Lower-priority evidence", "")
+				lower.EvidenceClass = tt.lowerClass
+				r.Findings = append(r.Findings, lower)
+			}
+
+			d := buildData(r)
+			if len(d.Groups) != 2 || d.Groups[0].Name != "preferred" {
+				t.Fatalf("group order=%v, want higher-priority evidence count first", d.Groups)
+			}
+		})
+	}
+}
+
 func TestWriteJSONRoundTrip(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "r.json")
 	if err := sampleReport().WriteJSON(p); err != nil {
@@ -142,8 +228,8 @@ func TestWriteJSONRoundTrip(t *testing.T) {
 	}
 	data, _ := os.ReadFile(p)
 	s := string(data)
-	if !strings.Contains(s, `"schema_version": "2.0"`) {
-		t.Error("report v2 schema marker missing")
+	if !strings.Contains(s, `"schema_version": "3.0"`) {
+		t.Error("report v3 schema marker missing")
 	}
 	if !strings.Contains(s, `"findings": [`) || strings.Contains(s, `"findings": null`) {
 		t.Error("JSON layout regression")
@@ -165,5 +251,32 @@ func TestIncompleteEmptyReportDoesNotClaimClean(t *testing.T) {
 	html := string(raw)
 	if strings.Contains(html, "system looks clean") || !strings.Contains(html, "scan was incomplete") {
 		t.Fatal("incomplete report presented as clean")
+	}
+}
+
+func TestCompleteEmptyReportUsesBoundedNoIndicatorsWording(t *testing.T) {
+	r := New("test", "linux", "TESTBOX")
+	r.Verdict = core.VerdictNoIndicators
+	r.Complete = true
+	p := filepath.Join(t.TempDir(), "complete.html")
+	if err := r.WriteHTML(p); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(raw)
+	for _, marker := range []string{
+		"No threat indicators detected",
+		"completed scan found no evidence strong enough to indicate compromise",
+		"not a guarantee that the endpoint is clean",
+	} {
+		if !strings.Contains(html, marker) {
+			t.Errorf("completed no-indicators report missing %q", marker)
+		}
+	}
+	if strings.Contains(html, "All clear") {
+		t.Error("completed no-indicators report claimed all clear")
 	}
 }

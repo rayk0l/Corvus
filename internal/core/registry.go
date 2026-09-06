@@ -122,10 +122,13 @@ func Run(ctx context.Context, s Scanner, cfg *Config) (res Result) {
 	return res
 }
 
-// SortFindings orders findings CRITICAL → INFO, then by module and title,
-// giving reports a deterministic layout across platforms.
+// SortFindings orders findings by evidence class, then CRITICAL to INFO,
+// module, and title, giving reports a deterministic layout across platforms.
 func SortFindings(fs []Finding) {
 	sort.SliceStable(fs, func(i, j int) bool {
+		if evidencePriority(fs[i].EvidenceClass) != evidencePriority(fs[j].EvidenceClass) {
+			return evidencePriority(fs[i].EvidenceClass) < evidencePriority(fs[j].EvidenceClass)
+		}
 		if fs[i].Risk != fs[j].Risk {
 			return fs[i].Risk < fs[j].Risk
 		}

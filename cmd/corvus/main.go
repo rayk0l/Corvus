@@ -293,12 +293,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "[!] HTML report failed: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "Verdict: %s | Coverage: %.0f%%\n  JSON: %s\n  HTML: %s\n", rep.Verdict, rep.Coverage, jsonPath, htmlPath)
+	fmt.Fprintf(stdout, "Assessment: %s | Coverage: %.0f%%\n  JSON: %s\n  HTML: %s\n", rep.Verdict, rep.Coverage, jsonPath, htmlPath)
 	return scanExitCode(rep.Cancelled, rep.Complete)
 }
 
 func printFindingTo(w io.Writer, finding core.Finding) {
-	fmt.Fprintf(w, "  %s %s\n", colorFor(finding.Risk), finding.Title)
+	fmt.Fprintf(w, "  %s [%s] %s\n", colorFor(finding.Risk), finding.EvidenceClass.Label(), finding.Title)
 	if finding.MitreID != "" {
 		fmt.Fprintf(w, "            MITRE: %s | Confidence: %d\n", finding.MitreID, finding.Confidence)
 	}
