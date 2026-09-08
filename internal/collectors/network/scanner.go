@@ -8,6 +8,7 @@ package network
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strings"
 
 	"github.com/rayk0l/corvus/internal/collectorutil"
@@ -18,18 +19,36 @@ import (
 
 const moduleName = "network_scanner"
 
-// inherentlySuspicious system binaries that should never call out.
-var inherentlySuspicious = map[string]bool{
+// dualUseProcesses are system utilities whose established peers merit review.
+var dualUseProcesses = map[string]bool{
 	"mshta.exe": true, "regsvr32.exe": true, "certutil.exe": true,
 	"bitsadmin.exe": true, "msiexec.exe": true, "rundll32.exe": true,
 }
 
-// scriptEngines are suspicious on any non-HTTPS port.
+// scriptEngines are reported when the observed remote peer port is not 443.
 var scriptEngines = map[string]bool{
 	"wscript.exe": true, "cscript.exe": true,
 }
 
 type Scanner struct{}
+
+type signatureObservation struct {
+	signed  bool
+	trusted bool
+	revoked bool
+	status  string
+}
+
+type connectionObservation struct {
+	status          string
+	remoteIP        string
+	remotePort      int
+	processName     string
+	processPath     string
+	pid             int32
+	userPathMatched bool
+	signature       signatureObservation
+}
 
 func New() *Scanner { return &Scanner{} }
 
@@ -45,13 +64,11 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 		return nil, fmt.Errorf("enumerate TCP connections: %w", err)
 	}
 
-	findings := make([]core.Finding, 0)
-	reported := make(map[string]bool)
-
+	observations := make([]connectionObservation, 0, len(conns))
 	for _, c := range conns {
 		select {
 		case <-ctx.Done():
-			return findings, ctx.Err()
+			return analyseConnections(observations, badIPs, torExits), ctx.Err()
 		default:
 		}
 		if c.Status != "ESTABLISHED" || c.Raddr.Port == 0 {
@@ -66,50 +83,98 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 		}
 
 		proc := collectorutil.GetProcessInfo(c.Pid)
-		nameLower := strings.ToLower(proc.Name)
-		reportKey := nameLower + ":" + remoteIP
-
-		mkDetails := func(extra map[string]any) map[string]any {
-			d := map[string]any{
-				"remote_ip":    remoteIP,
-				"remote_port":  int(c.Raddr.Port),
-				"process":      proc.Name,
-				"process_path": proc.Exe,
-				"pid":          proc.PID,
-			}
-			for k, v := range extra {
-				d[k] = v
-			}
-			return d
+		observation := connectionObservation{
+			status:      c.Status,
+			remoteIP:    remoteIP,
+			remotePort:  int(c.Raddr.Port),
+			processName: proc.Name,
+			processPath: proc.Exe,
+			pid:         proc.PID,
 		}
+		observation.userPathMatched = collectorutil.IsSuspiciousUserlandPath(proc.Exe)
+		if observation.userPathMatched {
+			observation.signature = observeSignature(wintrust.CheckFileSignature(proc.Exe))
+		}
+		observations = append(observations, observation)
+	}
+	return analyseConnections(observations, badIPs, torExits), nil
+}
 
-		// ---- Check 1: known malicious IP ----
-		if badIPs[strings.ToLower(remoteIP)] && !reported[reportKey] {
-			reported[reportKey] = true
-			f := core.NewFinding(moduleName, core.RiskCritical,
-				"Connection to known malicious IP: "+remoteIP,
-				"Process '"+proc.Name+"' is connected to a known C2/malicious IP.")
-			f.Kind = "network.malicious_ip"
-			f.Confidence = 95
-			f.Details = mkDetails(nil)
-			f.MitreID = "T1071"
-			f.Remediation = "Kill the process; block the IP at the firewall; investigate compromise."
-			findings = append(findings, f)
+func observeSignature(result wintrust.Result) signatureObservation {
+	status := "unsigned or verification unavailable"
+	if runtime.GOOS != "windows" {
+		status = "unsupported"
+	} else if result.Revoked {
+		status = "revoked by local revocation list"
+	} else if result.Trusted {
+		status = "trusted"
+	} else if result.Signed {
+		status = "signed but trust not established"
+	}
+	return signatureObservation{
+		signed:  result.Signed,
+		trusted: result.Trusted,
+		revoked: result.Revoked,
+		status:  status,
+	}
+}
+
+func analyseConnections(observations []connectionObservation, badIPs, torExits map[string]bool) []core.Finding {
+	findings := make([]core.Finding, 0)
+	reported := make(map[string]bool)
+
+	for _, observation := range observations {
+		if observation.status != "ESTABLISHED" || observation.remotePort == 0 {
+			continue
+		}
+		remoteIP := observation.remoteIP
+		if remoteIP == "" || remoteIP == "<nil>" || collectorutil.IsPrivateIP(remoteIP) {
 			continue
 		}
 
-		// ---- Check 1b: Tor exit node (audit only) ----
+		nameLower := strings.ToLower(observation.processName)
+		reportKey := nameLower + ":" + remoteIP
+		mkDetails := func(extra map[string]any) map[string]any {
+			details := map[string]any{
+				"remote_ip":    remoteIP,
+				"remote_port":  observation.remotePort,
+				"process":      observation.processName,
+				"process_path": observation.processPath,
+				"pid":          observation.pid,
+			}
+			for key, value := range extra {
+				details[key] = value
+			}
+			return details
+		}
+
+		if badIPs[strings.ToLower(remoteIP)] {
+			if !reported[reportKey] {
+				reported[reportKey] = true
+				f := core.NewFinding(moduleName, core.RiskCritical,
+					"Established TCP peer IP matched local threat-intelligence set: "+remoteIP,
+					"The established TCP peer IP "+remoteIP+" matched the local threat-intelligence set for process '"+observation.processName+"'.")
+				f.Kind = "network.threat_intel_peer"
+				f.EvidenceClass = core.EvidenceAnomaly
+				f.Confidence = 95
+				f.Details = mkDetails(nil)
+				f.Remediation = "Verify the local intelligence entry and preserve relevant process and network evidence for investigation."
+				findings = append(findings, f)
+			}
+			continue
+		}
+
 		torKey := "tor:" + remoteIP
 		if torExits[strings.ToLower(remoteIP)] && !reported[torKey] {
 			reported[torKey] = true
 			f := core.NewFinding(moduleName, core.RiskInfo,
-				"Connection to Tor exit node: "+remoteIP,
-				"Process '"+proc.Name+"' is connected to a known Tor exit node. "+
-					"Not inherently malicious but may indicate anonymised C2 or exfiltration.")
+				"Established TCP peer IP matched Tor exit list: "+remoteIP,
+				"The established TCP peer IP "+remoteIP+" appears in the local Tor exit list for process '"+observation.processName+"'; this is investigative context only.")
+			f.Kind = "network.tor_exit_peer"
+			f.EvidenceClass = core.EvidenceContext
 			f.Confidence = 55
 			f.Details = mkDetails(map[string]any{"tor_exit_node": true})
-			f.MitreID = "T1090.003"
-			f.Remediation = "Investigate why this process talks to Tor."
+			f.Remediation = "Verify whether this process's Tor peer is expected and preserve relevant network context."
 			findings = append(findings, f)
 		}
 
@@ -117,54 +182,56 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 			continue
 		}
 
-		// ---- Check 2: LOLBin with external connection ----
-		if inherentlySuspicious[nameLower] {
+		if dualUseProcesses[nameLower] {
 			reported[reportKey] = true
 			f := core.NewFinding(moduleName, core.RiskHigh,
-				fmt.Sprintf("Suspicious process with network: %s -> %s", proc.Name, remoteIP),
-				proc.Name+" should not be making outbound connections. Possible LOLBin abuse.")
+				fmt.Sprintf("Dual-use process has established TCP peer: %s, peer %s", observation.processName, remoteIP),
+				fmt.Sprintf("An established TCP peer %s was observed for process basename %s.", remoteIP, nameLower))
+			f.Kind = "network.dual_use_process_peer"
+			f.EvidenceClass = core.EvidenceAnomaly
 			f.Confidence = 85
 			f.Details = mkDetails(nil)
-			f.MitreID = "T1218"
-			f.Remediation = "Kill the process; investigate why this system binary calls out."
+			f.Remediation = "Verify the process invocation and preserve its command-line and network evidence for investigation."
 			findings = append(findings, f)
 			continue
 		}
 
-		// ---- Check 3: script engine on non-HTTPS port ----
-		if scriptEngines[nameLower] && int(c.Raddr.Port) != 443 {
+		if scriptEngines[nameLower] && observation.remotePort != 443 {
 			reported[reportKey] = true
 			f := core.NewFinding(moduleName, core.RiskMedium,
-				fmt.Sprintf("Script engine outbound: %s -> %s:%d", proc.Name, remoteIP, c.Raddr.Port),
-				"Script engine connecting on non-HTTPS port.")
+				fmt.Sprintf("Script engine has established TCP peer: %s, peer %s:%d", observation.processName, remoteIP, observation.remotePort),
+				fmt.Sprintf("The remote peer port %d is not 443 for script engine process '%s'.", observation.remotePort, observation.processName))
+			f.Kind = "network.script_engine_peer"
+			f.EvidenceClass = core.EvidenceAnomaly
 			f.Confidence = 70
 			f.Details = mkDetails(nil)
-			f.MitreID = "T1059.005"
-			f.Remediation = "Kill the process; investigate the script source and target."
+			f.Remediation = "Verify the script source and remote peer, and preserve relevant process and network evidence."
 			findings = append(findings, f)
 			continue
 		}
 
-		// ---- Check 4: unsigned binary from user path (Phase 3 adds signature check) ----
-		if collectorutil.IsSuspiciousUserlandPath(proc.Exe) && !reported[reportKey] {
-			sig := wintrust.CheckFileSignature(proc.Exe)
-			if sig.Trusted && !sig.Revoked {
+		if observation.userPathMatched && !reported[reportKey] {
+			if observation.signature.trusted && !observation.signature.revoked {
 				continue
 			}
 			reported[reportKey] = true
 			f := core.NewFinding(moduleName, core.RiskMedium,
-				fmt.Sprintf("User-path process with network: %s -> %s", proc.Name, remoteIP),
-				"Binary from a user-writable directory has an external connection.")
+				fmt.Sprintf("User-location process has established TCP peer: %s, peer %s", observation.processName, remoteIP),
+				"The process path matched the configured user-location marker and signature trust was not established for its established TCP peer.")
 			f.Kind = "network.user_path_connection"
+			f.EvidenceClass = core.EvidenceAnomaly
 			f.Confidence = 55
-			f.Details = mkDetails(map[string]any{
-				"signature_trusted": sig.Trusted,
-				"signature_revoked": sig.Revoked,
-			})
-			f.MitreID = "T1036"
-			f.Remediation = "Verify this software is expected."
+			signatureDetails := map[string]any{"signature_status": observation.signature.status}
+			switch observation.signature.status {
+			case "trusted", "revoked by local revocation list", "signed but trust not established":
+				signatureDetails["signature_signed"] = observation.signature.signed
+				signatureDetails["signature_trusted"] = observation.signature.trusted
+				signatureDetails["signature_revoked"] = observation.signature.revoked
+			}
+			f.Details = mkDetails(signatureDetails)
+			f.Remediation = "Verify this software and its remote peer are expected, and preserve relevant evidence if they are not."
 			findings = append(findings, f)
 		}
 	}
-	return findings, nil
+	return findings
 }

@@ -21,6 +21,18 @@ func TestPrintFindingIncludesEvidenceClass(t *testing.T) {
 	}
 }
 
+func TestPrintFindingIncludesConfidenceWithoutMITRE(t *testing.T) {
+	f := core.NewFinding("network_scanner", core.RiskCritical, "Threat-intelligence peer match", "test")
+	f.EvidenceClass = core.EvidenceAnomaly
+	f.Confidence = 95
+
+	var out bytes.Buffer
+	printFindingTo(&out, f)
+	if !strings.Contains(out.String(), "Confidence: 95") {
+		t.Fatalf("output omitted confidence when MITRE mapping was empty: %q", out.String())
+	}
+}
+
 func TestUnknownModuleFailsBeforeScanning(t *testing.T) {
 	var out, errOut bytes.Buffer
 	if code := run([]string{"--modules", "definitely_typo"}, &out, &errOut); code != 1 {

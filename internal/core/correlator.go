@@ -4,82 +4,50 @@ import (
 	"fmt"
 )
 
-// Cross-module correlation engine — port of legacy correlator.py.
-// Rule-based attack-chain detection: each rule fires only when ALL its
-// conditions match across DIFFERENT collectors, surfacing chains no
-// single module could see alone.
+// Cross-module correlation engine. Each rule fires only when all of its
+// conditions match across different collectors.
 
 type cond struct {
-	Module     string
-	Kind       string
-	HasRiskMin bool
-	RiskMin    RiskLevel
-	Any        bool
+	Module        string
+	Kind          string
+	EvidenceClass EvidenceClass
+	ConfidenceMin int
 }
 
 type correlationRule struct {
-	Name        string
-	Description string
-	MitreID     string
-	Risk        RiskLevel
-	Conds       []cond
+	Name          string
+	Kind          string
+	Description   string
+	Risk          RiskLevel
+	EvidenceClass EvidenceClass
+	Conds         []cond
 }
 
 // v3 module keys (snake_case) replace legacy display names.
 var correlationRules = []correlationRule{
 	{
-		Name:        "Active C2 Implant",
-		Description: "A process communicates with a known malicious C2 IP while persistence mechanisms are active — strong indicator of an active compromise.",
-		MitreID:     "T1071",
-		Risk:        RiskCritical,
+		Name:          "System Log Clear + Disabled Security Control",
+		Kind:          "correlation.log_clear_disabled_control",
+		Description:   "A System log-clear event and disabled security control were observed on the same host.",
+		Risk:          RiskHigh,
+		EvidenceClass: EvidenceAnomaly,
 		Conds: []cond{
-			{Module: "network_scanner", Kind: "network.malicious_ip"},
-			{Module: "persistence_scanner", Any: true},
+			{Module: "eventlog_scanner", Kind: "eventlog.log_cleared", EvidenceClass: EvidenceMaliciousBehavior, ConfidenceMin: 75},
+			{Module: "security_config_scanner", Kind: "security.control_disabled", EvidenceClass: EvidencePosture, ConfidenceMin: 75},
 		},
 	},
 	{
-		Name:        "Defense Evasion Chain",
-		Description: "Security logging was cleared AND Windows Defender monitoring tampered with — attackers blind defenses before payloads.",
-		MitreID:     "T1562.001",
-		Risk:        RiskHigh,
+		Name:          "System Log Clear + Confirmed File Indicator",
+		Kind:          "correlation.log_clear_confirmed_file_indicator",
+		Description:   "A System log-clear event and confirmed file indicator were observed on the same host.",
+		Risk:          RiskCritical,
+		EvidenceClass: EvidenceAnomaly,
 		Conds: []cond{
-			{Module: "eventlog_scanner", Kind: "eventlog.log_cleared"},
-			{Module: "security_config_scanner", Kind: "security.control_disabled"},
-		},
-	},
-	{
-		Name:        "LOLBin Abuse + Scheduled Task Persistence",
-		Description: "LOLBin abuse combined with suspicious scheduled tasks — common fileless persistence pattern.",
-		MitreID:     "T1218",
-		Risk:        RiskHigh,
-		Conds: []cond{
-			{Module: "process_scanner", Kind: "process.suspicious_cmdline"},
-			{Module: "scheduled_task_scanner", HasRiskMin: true, RiskMin: RiskMedium},
-		},
-	},
-	{
-		Name:        "Suspicious Service + Network Activity",
-		Description: "A new service installed alongside active connections — persistence plus C2/exfiltration.",
-		MitreID:     "T1543.003",
-		Risk:        RiskHigh,
-		Conds: []cond{
-			{Module: "eventlog_scanner", Kind: "eventlog.service_installed"},
-			{Module: "network_scanner", HasRiskMin: true, RiskMin: RiskMedium},
-		},
-	},
-	{
-		Name:        "Log Tampering + Malicious Activity",
-		Description: "Security logs cleared while other scanners report high-severity activity — strong compromise indicator.",
-		MitreID:     "T1070.001",
-		Risk:        RiskCritical,
-		Conds: []cond{
-			{Module: "eventlog_scanner", Kind: "eventlog.log_cleared"},
-			{Module: "file_scanner", HasRiskMin: true, RiskMin: RiskHigh},
+			{Module: "eventlog_scanner", Kind: "eventlog.log_cleared", EvidenceClass: EvidenceMaliciousBehavior, ConfidenceMin: 75},
+			{Module: "file_scanner", EvidenceClass: EvidenceConfirmedIndicator, ConfidenceMin: 80},
 		},
 	},
 }
-
-func riskOrder(r RiskLevel) int { return int(r) }
 
 func conditionMatches(c cond, byModule map[string][]Finding) []Finding {
 	findings := byModule[c.Module]
@@ -91,19 +59,19 @@ func conditionMatches(c cond, byModule map[string][]Finding) []Finding {
 		if c.Kind != "" && f.Kind != c.Kind {
 			continue
 		}
-		if c.HasRiskMin && riskOrder(f.Risk) > riskOrder(c.RiskMin) {
+		if c.EvidenceClass != "" && f.EvidenceClass != c.EvidenceClass {
+			continue
+		}
+		if f.Confidence < c.ConfidenceMin {
 			continue
 		}
 		matched = append(matched, f)
-	}
-	if c.Any && c.Kind == "" && !c.HasRiskMin {
-		return findings // whole module counts
 	}
 	return matched
 }
 
 // Correlate runs every rule against the merged finding set and returns
-// new chain findings to APPEND.
+// new factual correlation findings to append.
 func Correlate(findings []Finding) []Finding {
 	if len(findings) == 0 {
 		return nil
@@ -133,6 +101,7 @@ func Correlate(findings []Finding) []Finding {
 		var titles []string
 		modSeen := map[string]bool{}
 		var modules []string
+		confidence := 100
 		for _, f := range allMatched {
 			if !seenTitle[f.Title] {
 				seenTitle[f.Title] = true
@@ -143,6 +112,9 @@ func Correlate(findings []Finding) []Finding {
 			}
 		}
 		for _, f := range allMatched {
+			if f.Confidence < confidence {
+				confidence = f.Confidence
+			}
 			if !modSeen[f.Module] {
 				modSeen[f.Module] = true
 				modules = append(modules, f.Module)
@@ -150,16 +122,17 @@ func Correlate(findings []Finding) []Finding {
 		}
 
 		f := NewFinding("correlation_engine", rule.Risk,
-			fmt.Sprintf("Attack Chain: %s", rule.Name), rule.Description)
-		f.Confidence = 80
+			fmt.Sprintf("Correlated observations: %s", rule.Name), rule.Description)
+		f.Kind = rule.Kind
+		f.EvidenceClass = rule.EvidenceClass
+		f.Confidence = confidence
 		f.Details = map[string]any{
-			"chain_name":          rule.Name,
+			"correlation_name":    rule.Name,
 			"correlated_modules":  modules,
 			"correlated_findings": titles,
 			"conditions_matched":  len(rule.Conds),
 		}
-		f.MitreID = rule.MitreID
-		f.Remediation = "Correlated alert — investigate each linked finding and assess the overall chain."
+		f.Remediation = "Review the source observations and establish whether a relationship exists."
 		out = append(out, f)
 	}
 	return out

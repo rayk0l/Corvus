@@ -1,73 +1,245 @@
 package core
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
-func f2(module string, risk RiskLevel, title string) Finding {
-	f := NewFinding(module, risk, title, "d")
-	f.Confidence = 60
-	switch module {
-	case "network_scanner":
-		f.Kind = "network.malicious_ip"
-	case "persistence_scanner":
-		f.Kind = "persistence.suspicious"
-	case "eventlog_scanner":
-		f.Kind = "eventlog.log_cleared"
-	case "security_config_scanner":
-		f.Kind = "security.control_disabled"
-	}
+func correlationTestFinding(module, kind string, risk RiskLevel, class EvidenceClass, confidence int, title string) Finding {
+	f := NewFinding(module, risk, title, "test observation")
+	f.Kind = kind
+	f.EvidenceClass = class
+	f.Confidence = confidence
 	return f
 }
 
-func TestCorrelateActiveC2(t *testing.T) {
+func assessCorrelationTestFindings(findings []Finding) Assessment {
+	return Assess([]Result{{
+		Scanner:  "test",
+		Required: true,
+		Status:   StatusSuccess,
+		Findings: findings,
+	}}, true, false)
+}
+
+func TestCorrelateThreatIntelPeerAndUnrelatedPersistenceDoNotCreateActiveC2(t *testing.T) {
 	findings := []Finding{
-		f2("network_scanner", RiskCritical,
-			"Connection to known malicious IP: 1.2.3.4"),
-		f2("persistence_scanner", RiskMedium,
-			"Suspicious persistence: Runs from Temp — evil.exe"),
+		correlationTestFinding("network_scanner", "network.threat_intel_peer", RiskCritical, EvidenceAnomaly, 95,
+			"Established TCP peer IP matched local threat-intelligence set"),
+		correlationTestFinding("persistence_scanner", "persistence.suspicious", RiskMedium, EvidenceAnomaly, 60,
+			"Unrelated Run key observation"),
 	}
+
+	correlations := Correlate(findings)
+	if len(correlations) != 0 {
+		t.Fatalf("unlinked supporting observations created a correlation: %+v", correlations)
+	}
+
+	allFindings := append(append([]Finding{}, findings...), correlations...)
+	if got := assessCorrelationTestFindings(allFindings); got.Verdict != VerdictNoIndicators {
+		t.Fatalf("unrelated supporting observations manufactured verdict %s", got.Verdict)
+	}
+}
+
+func TestCorrelateStaleMaliciousIPKindDoesNotCreateActiveC2(t *testing.T) {
+	findings := []Finding{
+		correlationTestFinding("network_scanner", "network.malicious_ip", RiskCritical, EvidenceMaliciousBehavior, 95,
+			"Legacy malicious IP finding"),
+		correlationTestFinding("persistence_scanner", "persistence.suspicious", RiskMedium, EvidenceMaliciousBehavior, 60,
+			"Unrelated persistence finding"),
+	}
+
+	if got := Correlate(findings); len(got) != 0 {
+		t.Fatalf("stale network.malicious_ip kind created a suspended correlation: %+v", got)
+	}
+}
+
+func TestCorrelateSuspiciousCommandLineAndScheduledTaskFailClosedWithoutLinkage(t *testing.T) {
+	findings := []Finding{
+		correlationTestFinding("process_scanner", "process.suspicious_cmdline", RiskHigh, EvidenceMaliciousBehavior, 60,
+			"Suspicious command line for process A"),
+		correlationTestFinding("scheduled_task_scanner", "scheduled_task.hidden", RiskMedium, EvidenceAnomaly, 60,
+			"Unrelated scheduled task B"),
+	}
+
+	if got := Correlate(findings); len(got) != 0 {
+		t.Fatalf("findings without a shared process identity or other linkage correlated: %+v", got)
+	}
+}
+
+func TestCorrelateServiceInstallAndSupportingNetworkAnomalyDoNotCreateThreatEvidence(t *testing.T) {
+	networkFindings := []struct {
+		name       string
+		kind       string
+		risk       RiskLevel
+		confidence int
+	}{
+		{name: "threat intelligence peer", kind: "network.threat_intel_peer", risk: RiskCritical, confidence: 95},
+		{name: "dual-use process peer", kind: "network.dual_use_process_peer", risk: RiskHigh, confidence: 85},
+		{name: "script engine peer", kind: "network.script_engine_peer", risk: RiskMedium, confidence: 70},
+		{name: "user-path connection", kind: "network.user_path_connection", risk: RiskMedium, confidence: 55},
+	}
+
+	for _, tt := range networkFindings {
+		t.Run(tt.name, func(t *testing.T) {
+			findings := []Finding{
+				correlationTestFinding("eventlog_scanner", "eventlog.service_installed", RiskMedium, EvidenceForensicTrace, 75,
+					"System service-install event"),
+				correlationTestFinding("network_scanner", tt.kind, tt.risk, EvidenceAnomaly, tt.confidence,
+					"Supporting network observation"),
+			}
+
+			correlations := Correlate(findings)
+			if len(correlations) != 0 {
+				t.Errorf("unlinked service and network observations correlated: %+v", correlations)
+			}
+
+			allFindings := append(append([]Finding{}, findings...), correlations...)
+			if got := assessCorrelationTestFindings(allFindings); got.Verdict != VerdictNoIndicators {
+				t.Errorf("supporting network anomaly gained threat-bearing effect: verdict=%s", got.Verdict)
+			}
+		})
+	}
+}
+
+func TestCorrelateSystemLogClearAndDisabledControlAsFactualHostObservations(t *testing.T) {
+	findings := []Finding{
+		correlationTestFinding("eventlog_scanner", "eventlog.log_cleared", RiskHigh, EvidenceMaliciousBehavior, 83,
+			"System log-clear event"),
+		correlationTestFinding("security_config_scanner", "security.control_disabled", RiskHigh, EvidencePosture, 75,
+			"Disabled security control"),
+	}
+
 	got := Correlate(findings)
 	if len(got) != 1 {
-		t.Fatalf("expected 1 chain, got %d", len(got))
+		t.Fatalf("expected one factual host-level correlation, got %+v", got)
 	}
-	if got[0].Risk != RiskCritical || got[0].Title != "Attack Chain: Active C2 Implant" {
-		t.Errorf("wrong chain: %+v", got[0])
+	correlation := got[0]
+	if correlation.Kind != "correlation.log_clear_disabled_control" {
+		t.Errorf("Kind = %q, want stable rule identity", correlation.Kind)
 	}
-}
+	if !strings.HasPrefix(correlation.Title, "Correlated observations:") {
+		t.Errorf("title does not identify factual correlated observations: %q", correlation.Title)
+	}
+	if correlation.EvidenceClass != EvidenceAnomaly || correlation.Risk != RiskHigh {
+		t.Errorf("correlation semantics = %s/%s, want %s/%s", correlation.EvidenceClass, correlation.Risk, EvidenceAnomaly, RiskHigh)
+	}
+	if correlation.Confidence != 75 {
+		t.Errorf("correlation confidence = %d, want weakest input confidence 75", correlation.Confidence)
+	}
 
-func TestCorrelateRequiresAllConditions(t *testing.T) {
-	// persistence alone must NOT fire the C2 rule
-	got := Correlate([]Finding{
-		f2("persistence_scanner", RiskMedium, "Suspicious persistence: x"),
-	})
-	for _, g := range got {
-		if g.Title == "Attack Chain: Active C2 Implant" {
-			t.Error("chain fired with missing condition")
+	description := strings.ToLower(correlation.Description)
+	for _, fact := range []string{"system log-clear event", "disabled security control", "same host"} {
+		if !strings.Contains(description, fact) {
+			t.Errorf("description %q omits factual phrase %q", correlation.Description, fact)
+		}
+	}
+	for _, unsupported := range []string{"attacker", "tamper", "payload", "before", "because", "caused", "therefore"} {
+		if strings.Contains(description, unsupported) {
+			t.Errorf("description %q makes unsupported actor, tampering, payload, or causal claim via %q", correlation.Description, unsupported)
 		}
 	}
 }
 
-func TestCorrelateDefenseEvasion(t *testing.T) {
-	got := Correlate([]Finding{
-		f2("eventlog_scanner", RiskCritical, "System event log was cleared"),
-		f2("security_config_scanner", RiskHigh, "IOAV Protection disabled"),
-	})
-	found := false
-	for _, g := range got {
-		if g.Title == "Attack Chain: Defense Evasion Chain" {
-			found = true
-			if g.Risk != RiskHigh {
-				t.Errorf("want HIGH, got %v", g.Risk)
+func TestCorrelateSystemLogClearAndDisabledControlRequireExactClassesAndConfidence(t *testing.T) {
+	tests := []struct {
+		name         string
+		logClass     EvidenceClass
+		logConf      int
+		controlClass EvidenceClass
+		controlConf  int
+	}{
+		{name: "log clear below confidence threshold", logClass: EvidenceMaliciousBehavior, logConf: 74, controlClass: EvidencePosture, controlConf: 75},
+		{name: "disabled control below confidence threshold", logClass: EvidenceMaliciousBehavior, logConf: 75, controlClass: EvidencePosture, controlConf: 74},
+		{name: "log clear has wrong evidence class", logClass: EvidenceForensicTrace, logConf: 75, controlClass: EvidencePosture, controlConf: 75},
+		{name: "disabled control has wrong evidence class", logClass: EvidenceMaliciousBehavior, logConf: 75, controlClass: EvidenceAnomaly, controlConf: 75},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			findings := []Finding{
+				correlationTestFinding("eventlog_scanner", "eventlog.log_cleared", RiskHigh, tt.logClass, tt.logConf, "System log-clear event"),
+				correlationTestFinding("security_config_scanner", "security.control_disabled", RiskHigh, tt.controlClass, tt.controlConf, "Disabled security control"),
 			}
+			if got := Correlate(findings); len(got) != 0 {
+				t.Fatalf("ineligible evidence created correlation: %+v", got)
+			}
+		})
+	}
+}
+
+func TestCorrelateSystemLogClearAndConfirmedFileIndicatorAsFactualHostObservations(t *testing.T) {
+	findings := []Finding{
+		correlationTestFinding("eventlog_scanner", "eventlog.log_cleared", RiskHigh, EvidenceMaliciousBehavior, 78,
+			"System log-clear event"),
+		correlationTestFinding("file_scanner", "file_scanner.finding", RiskCritical, EvidenceConfirmedIndicator, 80,
+			"Confirmed file indicator"),
+	}
+
+	got := Correlate(findings)
+	if len(got) != 1 {
+		t.Fatalf("expected one factual host-level correlation, got %+v", got)
+	}
+	correlation := got[0]
+	if correlation.Kind != "correlation.log_clear_confirmed_file_indicator" {
+		t.Errorf("Kind = %q, want stable rule identity", correlation.Kind)
+	}
+	wantTitle := "Correlated observations: System Log Clear + Confirmed File Indicator"
+	if correlation.Title != wantTitle {
+		t.Errorf("title = %q, want %q", correlation.Title, wantTitle)
+	}
+	if correlation.EvidenceClass != EvidenceAnomaly || correlation.Risk != RiskCritical {
+		t.Errorf("correlation semantics = %s/%s, want %s/%s", correlation.EvidenceClass, correlation.Risk, EvidenceAnomaly, RiskCritical)
+	}
+	if correlation.Confidence != 78 {
+		t.Errorf("correlation confidence = %d, want weakest input confidence 78", correlation.Confidence)
+	}
+
+	description := strings.ToLower(correlation.Description)
+	for _, fact := range []string{"system log-clear event", "confirmed file indicator", "same host"} {
+		if !strings.Contains(description, fact) {
+			t.Errorf("description %q omits factual phrase %q", correlation.Description, fact)
 		}
 	}
-	if !found {
-		t.Fatal("defense evasion chain did not fire")
+	for _, unsupported := range []string{"while", "malicious activity", "execution", "attacker", "compromise"} {
+		if strings.Contains(description, unsupported) {
+			t.Errorf("description %q makes an unsupported activity or actor claim via %q", correlation.Description, unsupported)
+		}
+	}
+}
+
+func TestCorrelateSystemLogClearAndFileRequireConfirmedIndicatorAndConfidence(t *testing.T) {
+	tests := []struct {
+		name      string
+		logClass  EvidenceClass
+		logConf   int
+		fileKind  string
+		fileClass EvidenceClass
+		fileConf  int
+	}{
+		{name: "packed file heuristic", logClass: EvidenceMaliciousBehavior, logConf: 75, fileKind: "file.packed", fileClass: EvidenceMaliciousBehavior, fileConf: 55},
+		{name: "log clear below confidence threshold", logClass: EvidenceMaliciousBehavior, logConf: 74, fileKind: "file_scanner.finding", fileClass: EvidenceConfirmedIndicator, fileConf: 80},
+		{name: "file indicator below confidence threshold", logClass: EvidenceMaliciousBehavior, logConf: 75, fileKind: "file_scanner.finding", fileClass: EvidenceConfirmedIndicator, fileConf: 79},
+		{name: "log clear has wrong evidence class", logClass: EvidenceForensicTrace, logConf: 75, fileKind: "file_scanner.finding", fileClass: EvidenceConfirmedIndicator, fileConf: 80},
+		{name: "file finding has wrong evidence class", logClass: EvidenceMaliciousBehavior, logConf: 75, fileKind: "file_scanner.finding", fileClass: EvidenceMaliciousBehavior, fileConf: 90},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			findings := []Finding{
+				correlationTestFinding("eventlog_scanner", "eventlog.log_cleared", RiskHigh, tt.logClass, tt.logConf, "System log-clear event"),
+				correlationTestFinding("file_scanner", tt.fileKind, RiskCritical, tt.fileClass, tt.fileConf, "File observation"),
+			}
+			if got := Correlate(findings); len(got) != 0 {
+				t.Fatalf("ineligible evidence created correlation: %+v", got)
+			}
+		})
 	}
 }
 
 func TestCorrelateEmpty(t *testing.T) {
 	if got := Correlate(nil); len(got) != 0 {
-		t.Errorf("empty input should yield no chains")
+		t.Errorf("empty input should yield no correlations")
 	}
 }
 

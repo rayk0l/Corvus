@@ -50,7 +50,7 @@ listed certificates lose their trusted-signature benefits during scans.
 | Collector | Win | Nix | Finds |
 |---|---|---|---|
 | file_scanner | ✓ | ✓ | hash IOCs, string sigs, PE entropy/packer/RWX, installer awareness |
-| network | ✓ | ✓ | malicious IP/Tor conns, LOLBin callouts, user-path conns |
+| network | ✓ | ✓ | threat-intelligence/Tor peer matches, dual-use process peers, user-location process peers |
 | ports | ✓ | ✓ | RAT/backdoor listeners |
 | process | ✓ | ✓ | LOLBin cmdline abuse, encoded payloads |
 | persistence | ✓ | ✓ | Run keys / cron+systemd / LaunchAgents |
@@ -70,8 +70,9 @@ listed certificates lose their trusted-signature benefits during scans.
 | amcache | ✓ | – | UserAssist ROT13, BAM/DAM, MUICache |
 | memscan | ✓ | – | RWX regions, JIT allowlist, trusted downgrade |
 
-Plus the **correlation engine**: cross-collector chains (e.g. malicious
-C2 connection + live persistence ⇒ *Active C2 Implant*).
+The **correlation engine** is currently limited to constrained, factual
+host-level observations. Entity-linked attack stories remain suspended pending
+reliable identity or other linkage.
 
 ## False-positive philosophy
 

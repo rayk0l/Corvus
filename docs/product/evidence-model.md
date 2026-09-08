@@ -66,9 +66,10 @@ The current implementation deliberately starts conservative:
 - high/critical confirmed indicator, confidence >= 80 -> `LIKELY_COMPROMISED`;
 - otherwise, confirmed indicator, confidence >= 60 -> `SUSPICIOUS_ACTIVITY`;
 - critical malicious behavior, confidence >= 90 -> `LIKELY_COMPROMISED`;
-- critical correlation-chain behavior, confidence >= 80 -> `LIKELY_COMPROMISED`;
 - non-INFO malicious behavior, confidence >= 70 -> `SUSPICIOUS_ACTIVITY`;
 - high/critical forensic trace, confidence >= 75 -> `SUSPICIOUS_ACTIVITY`.
+
+Correlation origin grants no additional assessment authority. A correlation finding follows its evidence class, risk, and confidence thresholds exactly like any other finding.
 
 These numbers are provisional. They must eventually be calibrated from clean-host and controlled-attack corpora rather than intuition.
 
@@ -88,6 +89,8 @@ High-specificity detections should override the module default explicitly. Curre
 ## Correlation rule
 
 Correlation may promote supporting observations into a threat interpretation only when a rule has a defensible attacker story. Do not correlate two weak observations merely to manufacture severity.
+
+Current factual host-level correlations are classified as `ANOMALY` and do not affect the compromise assessment. Entity-linked attack stories remain suspended until reliable identity or other linkage is available.
 
 For every new correlation rule document:
 

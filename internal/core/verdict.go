@@ -44,8 +44,8 @@ func strongerVerdict(a, b Verdict) Verdict {
 }
 
 // findingVerdict converts one finding into its maximum allowed threat
-// assessment. Severity and confidence are not enough on their own: the
-// evidence class decides whether a finding is evidence of compromise at all.
+// assessment. Evidence class, risk, and confidence determine the result;
+// collector or correlation origin grants no additional assessment authority.
 func findingVerdict(f Finding) Verdict {
 	if !f.EvidenceClass.AffectsThreatAssessment() ||
 		(f.Risk == RiskInfo && f.EvidenceClass != EvidenceConfirmedIndicator) {
@@ -65,12 +65,6 @@ func findingVerdict(f Finding) Verdict {
 		}
 
 	case EvidenceMaliciousBehavior:
-		// Correlation findings combine independent evidence sources, so a
-		// critical chain can justify "likely compromised" at a lower
-		// confidence than one standalone heuristic.
-		if f.Module == "correlation_engine" && f.Risk == RiskCritical && f.Confidence >= 80 {
-			return VerdictLikelyCompromised
-		}
 		if f.Risk == RiskCritical && f.Confidence >= 90 {
 			return VerdictLikelyCompromised
 		}

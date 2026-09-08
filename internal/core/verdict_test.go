@@ -59,12 +59,18 @@ func TestAssessHighConfidenceBehaviorIsSuspicious(t *testing.T) {
 	}
 }
 
-func TestAssessCriticalCorrelationCanBeLikelyCompromised(t *testing.T) {
-	chain := NewFinding("correlation_engine", RiskCritical, "Attack Chain: Active C2 Implant", "multiple independent signals")
-	chain.Confidence = 80
-	got := Assess([]Result{{Scanner: "correlation_engine", Status: StatusSuccess, Findings: []Finding{chain}}}, true, false)
-	if got.Verdict != VerdictLikelyCompromised {
-		t.Fatalf("expected likely compromised, got %+v", got)
+func TestAssessCorrelationOriginDoesNotStrengthenMaliciousBehavior(t *testing.T) {
+	for _, module := range []string{"correlation_engine", "process_scanner"} {
+		t.Run(module, func(t *testing.T) {
+			finding := NewFinding(module, RiskCritical, "Critical malicious behavior", "observed behavior")
+			finding.EvidenceClass = EvidenceMaliciousBehavior
+			finding.Confidence = 80
+
+			got := Assess([]Result{{Scanner: module, Status: StatusSuccess, Findings: []Finding{finding}}}, true, false)
+			if got.Verdict != VerdictSuspiciousActivity {
+				t.Fatalf("module %q received origin-based assessment advantage: got %s, want %s", module, got.Verdict, VerdictSuspiciousActivity)
+			}
+		})
 	}
 }
 
@@ -87,8 +93,6 @@ func TestAssessEvidenceThresholdBoundaries(t *testing.T) {
 		{name: "standalone malicious critical at likely", module: "scanner", class: EvidenceMaliciousBehavior, risk: RiskCritical, confidence: 90, want: VerdictLikelyCompromised},
 		{name: "malicious high below suspicious", module: "scanner", class: EvidenceMaliciousBehavior, risk: RiskHigh, confidence: 69, want: VerdictNoIndicators},
 		{name: "malicious high at suspicious", module: "scanner", class: EvidenceMaliciousBehavior, risk: RiskHigh, confidence: 70, want: VerdictSuspiciousActivity},
-		{name: "correlation critical below likely", module: "correlation_engine", class: EvidenceMaliciousBehavior, risk: RiskCritical, confidence: 79, want: VerdictSuspiciousActivity},
-		{name: "correlation critical at likely", module: "correlation_engine", class: EvidenceMaliciousBehavior, risk: RiskCritical, confidence: 80, want: VerdictLikelyCompromised},
 		{name: "forensic high below suspicious", module: "scanner", class: EvidenceForensicTrace, risk: RiskHigh, confidence: 74, want: VerdictNoIndicators},
 		{name: "forensic high at suspicious", module: "scanner", class: EvidenceForensicTrace, risk: RiskHigh, confidence: 75, want: VerdictSuspiciousActivity},
 		{name: "malicious info remains non-assessment-bearing", module: "scanner", class: EvidenceMaliciousBehavior, risk: RiskInfo, confidence: 100, want: VerdictNoIndicators},

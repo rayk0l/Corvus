@@ -301,7 +301,9 @@ func printFindingTo(w io.Writer, finding core.Finding) {
 	fmt.Fprintf(w, "  %s [%s] %s\n", colorFor(finding.Risk), finding.EvidenceClass.Label(), finding.Title)
 	if finding.MitreID != "" {
 		fmt.Fprintf(w, "            MITRE: %s | Confidence: %d\n", finding.MitreID, finding.Confidence)
+		return
 	}
+	fmt.Fprintf(w, "            Confidence: %d\n", finding.Confidence)
 }
 
 func newScanID() string {
