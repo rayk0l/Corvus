@@ -67,6 +67,38 @@ func TestCorrelateSuspiciousCommandLineAndScheduledTaskFailClosedWithoutLinkage(
 	}
 }
 
+func TestCorrelateBroadProcessSyntaxAndScheduledTaskRemainUnrelated(t *testing.T) {
+	processKinds := []string{
+		"process.powershell_no_profile",
+		"process.powershell_network_method",
+		"process.powershell_frombase64string",
+		"process.bitsadmin_transfer",
+		"process.cmd_echo_pipe",
+		"process.general_userland_url",
+		"process.general_userland_base64like",
+		"process.general_userland_hidden",
+	}
+
+	for _, kind := range processKinds {
+		t.Run(kind, func(t *testing.T) {
+			findings := []Finding{
+				correlationTestFinding("process_scanner", kind, RiskInfo, EvidenceContext, 80,
+					"Supporting command-line syntax observation"),
+				correlationTestFinding("scheduled_task_scanner", "scheduled_task.hidden", RiskMedium, EvidenceAnomaly, 60,
+					"Unrelated scheduled task"),
+			}
+
+			correlations := Correlate(findings)
+			if len(correlations) != 0 {
+				t.Fatalf("unlinked Process and Scheduled Task observations correlated: %+v", correlations)
+			}
+			if got := assessCorrelationTestFindings(findings); got.Verdict != VerdictNoIndicators {
+				t.Fatalf("unrelated supporting observations manufactured verdict %s", got.Verdict)
+			}
+		})
+	}
+}
+
 func TestCorrelateServiceInstallAndSupportingNetworkAnomalyDoNotCreateThreatEvidence(t *testing.T) {
 	networkFindings := []struct {
 		name       string
