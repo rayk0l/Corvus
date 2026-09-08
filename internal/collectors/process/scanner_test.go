@@ -1,11 +1,55 @@
 package process
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rayk0l/corvus/internal/core"
 )
+
+type fakeProcessHandle struct {
+	pid            int32
+	name           string
+	cmdline        string
+	exe            string
+	startMS        int64
+	verifyStartMS  int64
+	nameErr        error
+	cmdlineErr     error
+	exeErr         error
+	startTimeErr   error
+	verifyStartErr error
+	cancel         context.CancelFunc
+}
+
+func (p fakeProcessHandle) PID() int32                           { return p.pid }
+func (p fakeProcessHandle) Name(context.Context) (string, error) { return p.name, p.nameErr }
+func (p fakeProcessHandle) Cmdline(context.Context) (string, error) {
+	if p.cancel != nil {
+		p.cancel()
+	}
+	return p.cmdline, p.cmdlineErr
+}
+func (p fakeProcessHandle) Exe(context.Context) (string, error) { return p.exe, p.exeErr }
+func (p fakeProcessHandle) CreateTime(context.Context) (int64, error) {
+	return p.startMS, p.startTimeErr
+}
+func (p fakeProcessHandle) VerifyCreateTime(context.Context) (int64, error) {
+	if p.verifyStartMS == 0 && p.verifyStartErr == nil {
+		return p.startMS, p.startTimeErr
+	}
+	return p.verifyStartMS, p.verifyStartErr
+}
+
+func processTestScanner(now time.Time, handles ...processHandle) *Scanner {
+	return &Scanner{
+		list: func(context.Context) ([]processHandle, error) { return handles, nil },
+		now:  func() time.Time { return now },
+	}
+}
 
 func TestBinKey(t *testing.T) {
 	cases := map[string]string{
@@ -227,5 +271,175 @@ func TestGeneralSupportingPatternsRequireUserlandPath(t *testing.T) {
 		if got := analyseCmdline("helper.exe", cmdline, `C:\Program Files\Helper\helper.exe`); len(got) != 0 {
 			t.Errorf("non-userland process emitted general finding for %q: %+v", cmdline, got)
 		}
+	}
+}
+
+func TestScanPropagatesProcessIdentityAndNormalizesStartTime(t *testing.T) {
+	observed := time.Date(2023, 11, 14, 22, 14, 20, 123000000, time.UTC)
+	s := processTestScanner(observed, fakeProcessHandle{
+		pid: 4242, name: "powershell.exe", cmdline: `powershell.exe -NoProfile Get-Date`,
+		exe: `C:\Program Files\PowerShell\7\pwsh.exe`, startMS: 1700000000123,
+	})
+	findings, err := s.Scan(context.Background(), &core.Config{IncludeSensitive: true})
+	if err != nil || len(findings) != 1 {
+		t.Fatalf("Scan() findings=%+v err=%v", findings, err)
+	}
+	f := findings[0]
+	if f.ProcessID == nil || *f.ProcessID != 4242 {
+		t.Fatalf("ProcessID = %v, want numeric PID 4242", f.ProcessID)
+	}
+	wantStart := time.Date(2023, 11, 14, 22, 13, 20, 123000000, time.UTC)
+	if f.ProcessStartTime == nil || !f.ProcessStartTime.Equal(wantStart) {
+		t.Errorf("ProcessStartTime = %v, want %s", f.ProcessStartTime, wantStart)
+	}
+	if f.ObservedAt == nil || !f.ObservedAt.Equal(observed) {
+		t.Errorf("ObservedAt = %v, want %s", f.ObservedAt, observed)
+	}
+	if f.ProcessName != "powershell.exe" || f.ExecutablePath != `C:\Program Files\PowerShell\7\pwsh.exe` {
+		t.Errorf("process identity = %q/%q", f.ProcessName, f.ExecutablePath)
+	}
+	if f.RawObservationID != "process:000001" {
+		t.Errorf("RawObservationID = %q", f.RawObservationID)
+	}
+	if !f.DetectedAt.After(wantStart) || f.DetectedAt.Equal(observed) {
+		t.Errorf("DetectedAt %s was conflated with process start or fixed observation time", f.DetectedAt)
+	}
+}
+
+func TestScanPreservesDistinctProcessInstancesAndPIDReuse(t *testing.T) {
+	observed := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
+	handles := []processHandle{
+		fakeProcessHandle{pid: 100, name: "powershell.exe", cmdline: `powershell -NoProfile Get-Date`, exe: `C:\PowerShell\pwsh.exe`, startMS: 1700000000000},
+		fakeProcessHandle{pid: 101, name: "powershell.exe", cmdline: `powershell -NoProfile Get-Date`, exe: `C:\PowerShell\pwsh.exe`, startMS: 1700000001000},
+		fakeProcessHandle{pid: 100, name: "powershell.exe", cmdline: `powershell -NoProfile Get-Date`, exe: `C:\PowerShell\pwsh.exe`, startMS: 1700000002000},
+	}
+	findings, err := processTestScanner(observed, handles...).Scan(context.Background(), &core.Config{IncludeSensitive: true})
+	if err != nil || len(findings) != 3 {
+		t.Fatalf("Scan() emitted %d findings, want 3 distinct instances; err=%v", len(findings), err)
+	}
+	seen := map[string]bool{}
+	for _, f := range findings {
+		if seen[f.RawObservationID] {
+			t.Fatalf("duplicate raw observation ID %q", f.RawObservationID)
+		}
+		seen[f.RawObservationID] = true
+	}
+	if got := core.ProcessLinkageBetween(findings[0], findings[2]); got != core.ProcessNotLinked {
+		t.Fatalf("same PID with different start times = %s, want NOT_LINKED", got)
+	}
+}
+
+func TestScanMultipleRuleMatchesShareRawObservation(t *testing.T) {
+	observed := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
+	s := processTestScanner(observed, fakeProcessHandle{
+		pid: 77, name: "powershell.exe", exe: `C:\PowerShell\pwsh.exe`, startMS: 1700000000000,
+		cmdline: `powershell -NoProfile Invoke-WebRequest https://intranet.example/file`,
+	})
+	findings, err := s.Scan(context.Background(), &core.Config{IncludeSensitive: true})
+	if err != nil || len(findings) != 2 {
+		t.Fatalf("Scan() emitted %d findings, want two semantic findings; err=%v", len(findings), err)
+	}
+	if findings[0].RawObservationID == "" || findings[0].RawObservationID != findings[1].RawObservationID {
+		t.Fatalf("rule matches do not share raw observation identity: %+v", findings)
+	}
+	if !core.FindingsKnownDependent(findings[0], findings[1]) {
+		t.Fatal("same process observation was treated as independent evidence")
+	}
+}
+
+func TestScanMetadataFailuresDoNotFabricateIdentity(t *testing.T) {
+	observed := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
+	s := processTestScanner(observed,
+		fakeProcessHandle{
+			pid: 88, name: "powershell.exe", cmdline: `powershell -NoProfile Get-Date`,
+			startTimeErr: errors.New("access denied"), exeErr: errors.New("process exited"),
+		},
+		fakeProcessHandle{
+			pid: 89, name: "powershell.exe", cmdlineErr: errors.New("access denied"),
+			exe: `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`, startMS: 1700000000000,
+		},
+	)
+	findings, err := s.Scan(context.Background(), &core.Config{IncludeSensitive: true})
+	if !errors.Is(err, core.ErrPartialCoverage) || len(findings) != 0 {
+		t.Fatalf("Scan() findings=%+v err=%v", findings, err)
+	}
+}
+
+func TestScanRejectsIdentityChangedDuringMetadataLookup(t *testing.T) {
+	observed := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
+	s := processTestScanner(observed, fakeProcessHandle{
+		pid: 91, name: "powershell.exe", cmdline: `powershell -NoProfile Get-Date`,
+		startMS: 1700000000000, verifyStartMS: 1700000001000,
+	})
+	findings, err := s.Scan(context.Background(), &core.Config{IncludeSensitive: true})
+	if !errors.Is(err, core.ErrPartialCoverage) || len(findings) != 0 {
+		t.Fatalf("Scan() findings=%+v err=%v", findings, err)
+	}
+}
+
+func TestScanRejectsReplacementBeforeInitialStartRead(t *testing.T) {
+	before := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
+	after := before.Add(2 * time.Second)
+	clockCalls := 0
+	s := processTestScanner(before, fakeProcessHandle{
+		pid: 93, name: "powershell.exe", cmdline: `powershell -NoProfile Get-Date`,
+		startMS: before.Add(time.Second).UnixMilli(),
+	})
+	s.now = func() time.Time {
+		clockCalls++
+		if clockCalls == 1 {
+			return before
+		}
+		return after
+	}
+	findings, err := s.Scan(context.Background(), &core.Config{IncludeSensitive: true})
+	if !errors.Is(err, core.ErrPartialCoverage) || len(findings) != 0 {
+		t.Fatalf("post-enumeration replacement findings=%+v err=%v", findings, err)
+	}
+}
+
+func TestScanSensitivePolicyPreservesIdentity(t *testing.T) {
+	observed := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
+	handle := fakeProcessHandle{pid: 90, name: "powershell.exe", cmdline: `powershell -NoProfile Get-Date`, exe: `C:\PowerShell\pwsh.exe`, startMS: 1700000000000}
+	redacted, err := processTestScanner(observed, handle).Scan(context.Background(), &core.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	included, err := processTestScanner(observed, handle).Scan(context.Background(), &core.Config{IncludeSensitive: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(redacted) != 1 || len(included) != 1 || redacted[0].Details["cmdline"] == included[0].Details["cmdline"] {
+		t.Fatalf("sensitive evidence policy did not differ as expected: redacted=%+v included=%+v", redacted, included)
+	}
+	if redacted[0].RawObservationID != included[0].RawObservationID || core.ProcessLinkageBetween(redacted[0], included[0]) != core.ProcessLinked {
+		t.Fatal("redaction changed non-sensitive process identity")
+	}
+}
+
+func TestScanCancellationAndEnumerationFailure(t *testing.T) {
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	findings, err := processTestScanner(time.Now().UTC(), fakeProcessHandle{pid: 1}).Scan(cancelled, &core.Config{})
+	if !errors.Is(err, context.Canceled) || len(findings) != 0 {
+		t.Fatalf("cancelled Scan() findings=%v err=%v", findings, err)
+	}
+
+	wantErr := errors.New("enumeration failed")
+	s := &Scanner{list: func(context.Context) ([]processHandle, error) { return nil, wantErr }}
+	if findings, err = s.Scan(context.Background(), &core.Config{}); !errors.Is(err, wantErr) || len(findings) != 0 {
+		t.Fatalf("enumeration failure findings=%v err=%v", findings, err)
+	}
+}
+
+func TestScanReturnsCancellationDuringMetadataLookup(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	s := processTestScanner(time.Now().UTC(), fakeProcessHandle{
+		pid: 92, name: "powershell.exe", cmdline: `powershell -NoProfile Get-Date`,
+		startMS: 1700000000000, cancel: cancel,
+	})
+	findings, err := s.Scan(ctx, &core.Config{IncludeSensitive: true})
+	if !errors.Is(err, context.Canceled) || len(findings) != 0 {
+		t.Fatalf("mid-lookup cancellation findings=%+v err=%v", findings, err)
 	}
 }

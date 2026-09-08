@@ -8,11 +8,13 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/rayk0l/corvus/internal/collectorutil"
 	"github.com/rayk0l/corvus/internal/core"
-	"github.com/shirou/gopsutil/v4/process"
+	gprocess "github.com/shirou/gopsutil/v4/process"
 )
 
 const moduleName = "process_scanner"
@@ -103,9 +105,60 @@ var generalPatterns = []cmdlinePattern{
 	mustSupportingPattern(`-hidden|-windowstyle\s+hidden`, "process.general_userland_hidden", "Hidden-window option text in command line"),
 }
 
-type Scanner struct{}
+type processHandle interface {
+	PID() int32
+	Name(context.Context) (string, error)
+	Cmdline(context.Context) (string, error)
+	Exe(context.Context) (string, error)
+	CreateTime(context.Context) (int64, error)
+	VerifyCreateTime(context.Context) (int64, error)
+}
 
-func New() *Scanner { return &Scanner{} }
+type processLister func(context.Context) ([]processHandle, error)
+
+type Scanner struct {
+	list processLister
+	now  func() time.Time
+}
+
+type systemProcess struct{ process *gprocess.Process }
+
+func (p systemProcess) PID() int32 { return p.process.Pid }
+func (p systemProcess) Name(ctx context.Context) (string, error) {
+	return p.process.NameWithContext(ctx)
+}
+func (p systemProcess) Cmdline(ctx context.Context) (string, error) {
+	return p.process.CmdlineWithContext(ctx)
+}
+func (p systemProcess) Exe(ctx context.Context) (string, error) {
+	return p.process.ExeWithContext(ctx)
+}
+func (p systemProcess) CreateTime(ctx context.Context) (int64, error) {
+	return p.process.CreateTimeWithContext(ctx)
+}
+func (p systemProcess) VerifyCreateTime(ctx context.Context) (int64, error) {
+	fresh, err := gprocess.NewProcessWithContext(ctx, p.process.Pid)
+	if err != nil {
+		return 0, err
+	}
+	return fresh.CreateTimeWithContext(ctx)
+}
+
+func listSystemProcesses(ctx context.Context) ([]processHandle, error) {
+	processes, err := gprocess.ProcessesWithContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	handles := make([]processHandle, 0, len(processes))
+	for _, process := range processes {
+		handles = append(handles, systemProcess{process: process})
+	}
+	return handles, nil
+}
+
+func New() *Scanner {
+	return &Scanner{list: listSystemProcesses, now: func() time.Time { return time.Now().UTC() }}
+}
 
 func (s *Scanner) Name() string { return moduleName }
 func (s *Scanner) Heavy() bool  { return false }
@@ -144,10 +197,12 @@ func analyseCmdline(binName, cmdline, exePath string) []core.Finding {
 		}
 		f.Confidence = confidence
 		f.Details = map[string]any{
-			"process":  binName,
-			"pattern":  p.description,
-			"cmdline":  truncate(cmdline, 500),
-			"exe_path": exePath,
+			"process": binName,
+			"pattern": p.description,
+			"cmdline": truncate(cmdline, 500),
+		}
+		if exePath != "" {
+			f.Details["exe_path"] = exePath
 		}
 		if p.evidenceClass == "" {
 			f.Details["detection"] = map[bool]string{true: "LOLBin Abuse", false: "General Suspicious"}[isLolbin]
@@ -192,37 +247,119 @@ func applySensitiveEvidencePolicy(f *core.Finding, includeSensitive bool) {
 	}
 }
 
+type processObservation struct {
+	rawObservationID           string
+	observedAt                 time.Time
+	pid                        int32
+	startTime                  *time.Time
+	name                       string
+	cmdline                    string
+	exePath                    string
+	processMetadataUnavailable []string
+}
+
+func collectProcessObservation(ctx context.Context, handle processHandle, rawID string, identityNotAfter time.Time) processObservation {
+	observation := processObservation{
+		rawObservationID: rawID,
+		pid:              handle.PID(),
+	}
+	if startMS, err := handle.CreateTime(ctx); err == nil && startMS > 0 {
+		start := time.UnixMilli(startMS).UTC()
+		observation.startTime = &start
+	} else {
+		observation.processMetadataUnavailable = []string{"process_identity", "process_start_time"}
+		return observation
+	}
+	if name, err := handle.Name(ctx); err == nil && name != "" {
+		observation.name = name
+	} else {
+		observation.processMetadataUnavailable = append(observation.processMetadataUnavailable, "process_name")
+	}
+	if cmdline, err := handle.Cmdline(ctx); err == nil {
+		observation.cmdline = cmdline
+	} else {
+		observation.processMetadataUnavailable = append(observation.processMetadataUnavailable, "command_line")
+	}
+	if exePath, err := handle.Exe(ctx); err == nil && exePath != "" {
+		observation.exePath = exePath
+	} else {
+		observation.processMetadataUnavailable = append(observation.processMetadataUnavailable, "executable_path")
+	}
+	if observation.startTime != nil {
+		verifiedMS, err := handle.VerifyCreateTime(ctx)
+		if err != nil || verifiedMS <= 0 || observation.startTime.After(identityNotAfter) ||
+			!observation.startTime.Equal(time.UnixMilli(verifiedMS).UTC()) {
+			observation.startTime, observation.name, observation.cmdline, observation.exePath = nil, "", "", ""
+			observation.processMetadataUnavailable = append(observation.processMetadataUnavailable, "process_identity")
+		}
+	}
+	sort.Strings(observation.processMetadataUnavailable)
+	return observation
+}
+
+func analyseProcessObservation(observation processObservation) []core.Finding {
+	findings := analyseCmdline(observation.name, observation.cmdline, observation.exePath)
+	for i := range findings {
+		pid := observation.pid
+		findings[i].ProcessID = &pid
+		if observation.startTime != nil {
+			start := observation.startTime.UTC()
+			findings[i].ProcessStartTime = &start
+		}
+		observedAt := observation.observedAt.UTC()
+		findings[i].ObservedAt = &observedAt
+		findings[i].RawObservationID = observation.rawObservationID
+		findings[i].ProcessName = observation.name
+		findings[i].ExecutablePath = observation.exePath
+		findings[i].ProcessMetadataUnavailable = append([]string(nil), observation.processMetadataUnavailable...)
+	}
+	return findings
+}
+
 func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, error) {
-	procs, err := process.Processes()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	list := s.list
+	if list == nil {
+		list = listSystemProcesses
+	}
+	now := s.now
+	if now == nil {
+		now = func() time.Time { return time.Now().UTC() }
+	}
+	processes, err := list(ctx)
 	if err != nil {
 		return nil, err
 	}
 
 	findings := make([]core.Finding, 0)
-	dedup := make(map[string]bool) // bin|pattern-desc
-
-	for _, p := range procs {
+	incompleteObservations := 0
+	for index, process := range processes {
 		select {
 		case <-ctx.Done():
 			return findings, ctx.Err()
 		default:
 		}
-		name, err := p.Name()
-		if err != nil || name == "" {
-			continue
+		identityNotAfter := now().UTC()
+		observation := collectProcessObservation(ctx, process, fmt.Sprintf("process:%06d", index+1), identityNotAfter)
+		observation.observedAt = now().UTC()
+		if err := ctx.Err(); err != nil {
+			return findings, err
 		}
-		cmdline, _ := p.Cmdline() // access-denied -> empty, skip silently
-		exePath, _ := p.Exe()
-
-		for _, f := range analyseCmdline(name, cmdline, exePath) {
+		if len(observation.processMetadataUnavailable) > 0 {
+			incompleteObservations++
+		}
+		for _, f := range analyseProcessObservation(observation) {
 			applySensitiveEvidencePolicy(&f, cfg.IncludeSensitive)
-			k := binKey(name) + "|" + f.Details["pattern"].(string)
-			if dedup[k] {
-				continue
-			}
-			dedup[k] = true
 			findings = append(findings, f)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return findings, err
+	}
+	if incompleteObservations > 0 {
+		return findings, fmt.Errorf("%w: process metadata unavailable for %d of %d observations", core.ErrPartialCoverage, incompleteObservations, len(processes))
 	}
 	return findings, nil
 }

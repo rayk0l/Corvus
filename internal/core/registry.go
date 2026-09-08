@@ -78,8 +78,9 @@ const (
 )
 
 var (
-	ErrUnsupported = errors.New("collector unsupported on this platform")
-	ErrDisabled    = errors.New("collector disabled")
+	ErrUnsupported     = errors.New("collector unsupported on this platform")
+	ErrDisabled        = errors.New("collector disabled")
+	ErrPartialCoverage = errors.New("collector completed with partial coverage")
 )
 
 // Run executes a single scanner with panic recovery, mirroring the
@@ -113,6 +114,8 @@ func Run(ctx context.Context, s Scanner, cfg *Config) (res Result) {
 		switch {
 		case errors.Is(err, ErrUnsupported), errors.Is(err, ErrDisabled):
 			res.Status = StatusUnsupported
+		case errors.Is(err, ErrPartialCoverage):
+			res.Status = StatusPartial
 		case len(findings) > 0:
 			res.Status = StatusPartial
 		default:

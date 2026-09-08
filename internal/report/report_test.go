@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rayk0l/corvus/internal/core"
 )
@@ -228,11 +229,50 @@ func TestWriteJSONRoundTrip(t *testing.T) {
 	}
 	data, _ := os.ReadFile(p)
 	s := string(data)
-	if !strings.Contains(s, `"schema_version": "3.0"`) {
-		t.Error("report v3 schema marker missing")
+	if !strings.Contains(s, `"schema_version": "3.1"`) {
+		t.Error("report v3.1 schema marker missing")
 	}
 	if !strings.Contains(s, `"findings": [`) || strings.Contains(s, `"findings": null`) {
 		t.Error("JSON layout regression")
+	}
+}
+
+func TestBuildDataIncludesCanonicalIdentityDetails(t *testing.T) {
+	pid := int32(4242)
+	start := time.Date(2023, 11, 14, 22, 13, 20, 123000000, time.UTC)
+	observed := start.Add(time.Minute)
+	f := mk("process_scanner", core.RiskInfo, "Identity finding", "")
+	f.ProcessID = &pid
+	f.ProcessStartTime = &start
+	f.ProcessName = "agent.exe"
+	f.ExecutablePath = `C:\Program Files\Agent\agent.exe`
+	f.ObservedAt = &observed
+	f.RawObservationID = "process:000001"
+	f.ProcessMetadataUnavailable = []string{"executable_path"}
+	f.Details = map[string]any{"process": "agent.exe", "pid": int32(4242), "exe_path": f.ExecutablePath}
+	r := sampleReport()
+	r.Findings = []core.Finding{f}
+
+	d := buildData(r)
+	rows := map[string]string{}
+	for _, row := range d.Groups[0].Findings[0].DetailRows {
+		rows[row.Key] = row.Val
+	}
+	for key, want := range map[string]string{
+		"detected_at": f.DetectedAt.UTC().Format(time.RFC3339Nano),
+		"process_id":  "4242", "process_start_time": "2023-11-14T22:13:20.123Z",
+		"process_name": "agent.exe", "executable_path": `C:\Program Files\Agent\agent.exe`,
+		"observed_at": "2023-11-14T22:14:20.123Z", "raw_observation_id": "process:000001",
+		"process_metadata_unavailable": "executable_path",
+	} {
+		if rows[key] != want {
+			t.Errorf("detail row %q = %q, want %q; all rows=%v", key, rows[key], want, rows)
+		}
+	}
+	for _, legacy := range []string{"process", "pid", "exe_path"} {
+		if _, present := rows[legacy]; present {
+			t.Errorf("HTML duplicated legacy identity alias %q: %v", legacy, rows)
+		}
 	}
 }
 

@@ -124,12 +124,39 @@ func buildData(r *Report) *htmlData {
 		}
 
 		view := findingView{Finding: f}
+		view.DetailRows = append(view.DetailRows, detailRow{Key: "detected_at", Val: f.DetectedAt.UTC().Format(time.RFC3339Nano)})
+		if f.ProcessID != nil {
+			view.DetailRows = append(view.DetailRows, detailRow{Key: "process_id", Val: fmt.Sprintf("%d", *f.ProcessID)})
+		}
+		if f.ProcessStartTime != nil {
+			view.DetailRows = append(view.DetailRows, detailRow{Key: "process_start_time", Val: f.ProcessStartTime.UTC().Format(time.RFC3339Nano)})
+		}
+		if f.ProcessName != "" {
+			view.DetailRows = append(view.DetailRows, detailRow{Key: "process_name", Val: f.ProcessName})
+		}
+		if f.ExecutablePath != "" {
+			view.DetailRows = append(view.DetailRows, detailRow{Key: "executable_path", Val: f.ExecutablePath})
+		}
+		if f.ObservedAt != nil {
+			view.DetailRows = append(view.DetailRows, detailRow{Key: "observed_at", Val: f.ObservedAt.UTC().Format(time.RFC3339Nano)})
+		}
+		if f.RawObservationID != "" {
+			view.DetailRows = append(view.DetailRows, detailRow{Key: "raw_observation_id", Val: f.RawObservationID})
+		}
+		if len(f.ProcessMetadataUnavailable) > 0 {
+			view.DetailRows = append(view.DetailRows, detailRow{Key: "process_metadata_unavailable", Val: strings.Join(f.ProcessMetadataUnavailable, ", ")})
+		}
 		keys := make([]string, 0, len(f.Details))
 		for k := range f.Details {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
+			if (k == "pid" && f.ProcessID != nil) ||
+				(k == "process" && f.ProcessName != "") ||
+				((k == "exe_path" || k == "process_path") && f.ExecutablePath != "") {
+				continue
+			}
 			v := fmt.Sprintf("%v", f.Details[k])
 			if strings.TrimSpace(v) == "" || v == "<nil>" || v == "[]" || v == "map[]" {
 				continue

@@ -72,17 +72,24 @@ func (r RiskLevel) Deduction() int {
 //   - MitreID lives here, NOT on the Scanner interface: one collector can
 //     emit findings spanning multiple techniques (e.g. T1027.002 + T1204.002).
 type Finding struct {
-	Module        string         `json:"module"`
-	Kind          string         `json:"kind"`
-	EvidenceClass EvidenceClass  `json:"evidence_class"`
-	Risk          RiskLevel      `json:"risk"`
-	Title         string         `json:"title"`
-	Description   string         `json:"description"`
-	Confidence    int            `json:"confidence"`
-	Details       map[string]any `json:"details,omitempty"`
-	MitreID       string         `json:"mitre_id,omitempty"`
-	Remediation   string         `json:"remediation,omitempty"`
-	DetectedAt    time.Time      `json:"detected_at"`
+	Module                     string         `json:"module"`
+	Kind                       string         `json:"kind"`
+	EvidenceClass              EvidenceClass  `json:"evidence_class"`
+	Risk                       RiskLevel      `json:"risk"`
+	Title                      string         `json:"title"`
+	Description                string         `json:"description"`
+	Confidence                 int            `json:"confidence"`
+	Details                    map[string]any `json:"details,omitempty"`
+	MitreID                    string         `json:"mitre_id,omitempty"`
+	Remediation                string         `json:"remediation,omitempty"`
+	DetectedAt                 time.Time      `json:"detected_at"`
+	ObservedAt                 *time.Time     `json:"observed_at,omitempty"`
+	RawObservationID           string         `json:"raw_observation_id,omitempty"`
+	ProcessID                  *int32         `json:"process_id,omitempty"`
+	ProcessStartTime           *time.Time     `json:"process_start_time,omitempty"`
+	ProcessName                string         `json:"process_name,omitempty"`
+	ExecutablePath             string         `json:"executable_path,omitempty"`
+	ProcessMetadataUnavailable []string       `json:"process_metadata_unavailable,omitempty"`
 }
 
 // MarshalJSON renders the risk as its human-readable name.
@@ -153,6 +160,21 @@ func (f Finding) Validate() error {
 	}
 	if f.Confidence < 0 || f.Confidence > 100 {
 		missing = append(missing, fmt.Sprintf("confidence=%d out of range", f.Confidence))
+	}
+	if f.ProcessID != nil && *f.ProcessID <= 0 {
+		missing = append(missing, "process_id must be positive")
+	}
+	if f.ProcessStartTime != nil && f.ProcessID == nil {
+		missing = append(missing, "process_start_time requires process_id")
+	}
+	if f.ProcessStartTime != nil && f.ProcessStartTime.IsZero() {
+		missing = append(missing, "process_start_time must not be zero")
+	}
+	if f.ObservedAt != nil && f.ObservedAt.IsZero() {
+		missing = append(missing, "observed_at must not be zero")
+	}
+	if f.ProcessStartTime != nil && f.ObservedAt != nil && f.ProcessStartTime.After(*f.ObservedAt) {
+		missing = append(missing, "process_start_time is after observed_at")
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("invalid finding: missing/invalid %s", strings.Join(missing, ", "))

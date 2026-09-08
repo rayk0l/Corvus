@@ -90,7 +90,42 @@ High-specificity detections should override the module default explicitly. Curre
 
 Correlation may promote supporting observations into a threat interpretation only when a rule has a defensible attacker story. Do not correlate two weak observations merely to manufacture severity.
 
-Current factual host-level correlations are classified as `ANOMALY` and do not affect the compromise assessment. Entity-linked attack stories remain suspended until reliable identity or other linkage is available.
+Current factual host-level correlations are classified as `ANOMALY` and do not affect the compromise assessment. Entity-linked attack stories remain suspended until individual rules satisfy exact linkage, class/confidence, dependence, and wording gates.
+
+## Identity and time semantics
+
+Report schema `3.1` adds optional canonical fields for `process_id`,
+`process_start_time`, `process_name`, `executable_path`, `observed_at`,
+`raw_observation_id`, and unavailable process metadata. Absence means the
+collector did not establish that value; it must not be replaced with a guessed
+or sentinel identity.
+
+`detected_at` is when Corvus created the finding. `observed_at` is when the
+collector observed the source state. A process start time identifies process
+instance metadata and is not the time that command-line behavior occurred. A
+Network `observed_at` value describes a TCP-table snapshot, never socket
+creation time.
+
+A process instance is linkable only through the same positive numeric PID and
+the same observed process start time, with compatible source observation time.
+PID-only, basename-only, path-only, and missing-time comparisons are
+indeterminate. The same PID with a different start time is not linked because
+it represents PID reuse.
+
+`raw_observation_id` is opaque and scan-local. Findings sharing it were derived
+from one collector observation and are not independent corroboration. Findings
+linked to the same process instance may also be dependent views; linkage does
+not by itself establish causality or increase confidence.
+
+JSON retains collector-specific detail keys for compatibility. The HTML report
+renders `detected_at` and the canonical identity fields once, suppressing legacy
+display aliases such as `pid`, `process`, `exe_path`, and `process_path` when
+their canonical value is available.
+
+Process and Network collection report an incomplete collector result when
+required process metadata cannot be read or process identity cannot be
+bracketed safely. Findings collected before that condition are retained;
+metadata loss must not become a successful negative assessment.
 
 For every new correlation rule document:
 

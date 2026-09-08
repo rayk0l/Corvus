@@ -70,6 +70,21 @@ func conditionMatches(c cond, byModule map[string][]Finding) []Finding {
 	return matched
 }
 
+func correlationProcessLinkage(a, b Finding) ProcessLinkage {
+	return ProcessLinkageBetween(a, b)
+}
+
+func correlationInputsMayBeDependent(findings []Finding) bool {
+	for i := range findings {
+		for j := i + 1; j < len(findings); j++ {
+			if FindingsKnownDependent(findings[i], findings[j]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Correlate runs every rule against the merged finding set and returns
 // new factual correlation findings to append.
 func Correlate(findings []Finding) []Finding {

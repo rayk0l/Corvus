@@ -9,12 +9,14 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/rayk0l/corvus/internal/collectorutil"
 	"github.com/rayk0l/corvus/internal/core"
 	"github.com/rayk0l/corvus/internal/wintrust"
-	"github.com/shirou/gopsutil/v4/net"
+	gnet "github.com/shirou/gopsutil/v4/net"
 )
 
 const moduleName = "network_scanner"
@@ -30,7 +32,14 @@ var scriptEngines = map[string]bool{
 	"wscript.exe": true, "cscript.exe": true,
 }
 
-type Scanner struct{}
+type connectionLister func(context.Context, string) ([]gnet.ConnectionStat, error)
+type processResolver func(context.Context, int32) collectorutil.ProcInfo
+
+type Scanner struct {
+	connections connectionLister
+	resolve     processResolver
+	now         func() time.Time
+}
 
 type signatureObservation struct {
 	signed  bool
@@ -40,17 +49,30 @@ type signatureObservation struct {
 }
 
 type connectionObservation struct {
-	status          string
-	remoteIP        string
-	remotePort      int
-	processName     string
-	processPath     string
-	pid             int32
-	userPathMatched bool
-	signature       signatureObservation
+	rawObservationID           string
+	observedAt                 time.Time
+	status                     string
+	protocol                   string
+	localIP                    string
+	localPort                  int
+	remoteIP                   string
+	remotePort                 int
+	processName                string
+	processPath                string
+	pid                        int32
+	processStartTime           *time.Time
+	processMetadataUnavailable []string
+	userPathMatched            bool
+	signature                  signatureObservation
 }
 
-func New() *Scanner { return &Scanner{} }
+func New() *Scanner {
+	return &Scanner{
+		connections: gnet.ConnectionsWithContext,
+		resolve:     collectorutil.LookupProcessInfo,
+		now:         func() time.Time { return time.Now().UTC() },
+	}
+}
 
 func (s *Scanner) Name() string { return moduleName }
 func (s *Scanner) Heavy() bool  { return false }
@@ -59,12 +81,28 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 	badIPs := collectorutil.LoadIOCFile(cfg.SigpackDir, "tp/bad_ips.txt")
 	torExits := collectorutil.LoadIOCFile(cfg.SigpackDir, "tp/tor_exits.txt")
 
-	conns, err := net.ConnectionsWithContext(ctx, "tcp")
+	connections := s.connections
+	if connections == nil {
+		connections = gnet.ConnectionsWithContext
+	}
+	resolve := s.resolve
+	if resolve == nil {
+		resolve = collectorutil.LookupProcessInfo
+	}
+	now := s.now
+	if now == nil {
+		now = func() time.Time { return time.Now().UTC() }
+	}
+	snapshotStartedAt := now().UTC()
+	conns, err := connections(ctx, "tcp")
 	if err != nil {
 		return nil, fmt.Errorf("enumerate TCP connections: %w", err)
 	}
+	observedAt := now().UTC()
 
 	observations := make([]connectionObservation, 0, len(conns))
+	processes := make(map[int32]collectorutil.ProcInfo)
+	incompletePIDs := make(map[int32]struct{})
 	for _, c := range conns {
 		select {
 		case <-ctx.Done():
@@ -82,22 +120,74 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 			continue
 		}
 
-		proc := collectorutil.GetProcessInfo(c.Pid)
-		observation := connectionObservation{
-			status:      c.Status,
-			remoteIP:    remoteIP,
-			remotePort:  int(c.Raddr.Port),
-			processName: proc.Name,
-			processPath: proc.Exe,
-			pid:         proc.PID,
+		proc, present := processes[c.Pid]
+		if !present {
+			proc = resolve(ctx, c.Pid)
+			processes[c.Pid] = proc
 		}
-		observation.userPathMatched = collectorutil.IsSuspiciousUserlandPath(proc.Exe)
+		if err := ctx.Err(); err != nil {
+			return analyseConnections(observations, badIPs, torExits), err
+		}
+		observation := connectionObservationFromStat(c, proc, snapshotStartedAt, observedAt, fmt.Sprintf("network:%06d", len(observations)+1))
+		if len(observation.processMetadataUnavailable) > 0 {
+			incompletePIDs[c.Pid] = struct{}{}
+		}
+		observation.userPathMatched = collectorutil.IsSuspiciousUserlandPath(observation.processPath)
 		if observation.userPathMatched {
-			observation.signature = observeSignature(wintrust.CheckFileSignature(proc.Exe))
+			observation.signature = observeSignature(wintrust.CheckFileSignature(observation.processPath))
+		}
+		if err := ctx.Err(); err != nil {
+			return analyseConnections(observations, badIPs, torExits), err
 		}
 		observations = append(observations, observation)
 	}
-	return analyseConnections(observations, badIPs, torExits), nil
+	if err := ctx.Err(); err != nil {
+		return analyseConnections(observations, badIPs, torExits), err
+	}
+	findings, err := analyseConnectionsContext(ctx, observations, badIPs, torExits)
+	if err != nil {
+		return findings, err
+	}
+	if len(incompletePIDs) > 0 {
+		return findings, fmt.Errorf("%w: process metadata unavailable for %d TCP owner(s)", core.ErrPartialCoverage, len(incompletePIDs))
+	}
+	return findings, nil
+}
+
+func connectionObservationFromStat(stat gnet.ConnectionStat, proc collectorutil.ProcInfo, identityNotAfter, observedAt time.Time, rawID string) connectionObservation {
+	observation := connectionObservation{
+		rawObservationID:           rawID,
+		observedAt:                 observedAt.UTC(),
+		status:                     stat.Status,
+		protocol:                   "tcp",
+		localIP:                    stat.Laddr.IP,
+		localPort:                  int(stat.Laddr.Port),
+		remoteIP:                   stat.Raddr.IP,
+		remotePort:                 int(stat.Raddr.Port),
+		pid:                        stat.Pid,
+		processMetadataUnavailable: append([]string(nil), proc.ProcessMetadataUnavailable...),
+	}
+	if proc.PID == stat.Pid && proc.StartTime != nil && !proc.StartTime.After(identityNotAfter) {
+		start := proc.StartTime.UTC()
+		observation.processStartTime = &start
+		observation.processName = proc.Name
+		observation.processPath = proc.Exe
+	} else if proc.PID != stat.Pid || proc.StartTime != nil {
+		observation.processMetadataUnavailable = append(observation.processMetadataUnavailable, "process_identity")
+	} else if !containsString(observation.processMetadataUnavailable, "process_start_time") {
+		observation.processMetadataUnavailable = append(observation.processMetadataUnavailable, "process_start_time")
+	}
+	sort.Strings(observation.processMetadataUnavailable)
+	return observation
+}
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
 }
 
 func observeSignature(result wintrust.Result) signatureObservation {
@@ -120,10 +210,18 @@ func observeSignature(result wintrust.Result) signatureObservation {
 }
 
 func analyseConnections(observations []connectionObservation, badIPs, torExits map[string]bool) []core.Finding {
+	findings, _ := analyseConnectionsContext(context.Background(), observations, badIPs, torExits)
+	return findings
+}
+
+func analyseConnectionsContext(ctx context.Context, observations []connectionObservation, badIPs, torExits map[string]bool) ([]core.Finding, error) {
 	findings := make([]core.Finding, 0)
 	reported := make(map[string]bool)
 
-	for _, observation := range observations {
+	for index, observation := range observations {
+		if err := ctx.Err(); err != nil {
+			return findings, err
+		}
 		if observation.status != "ESTABLISHED" || observation.remotePort == 0 {
 			continue
 		}
@@ -133,48 +231,92 @@ func analyseConnections(observations []connectionObservation, badIPs, torExits m
 		}
 
 		nameLower := strings.ToLower(observation.processName)
-		reportKey := nameLower + ":" + remoteIP
+		reportKey := observation.rawObservationID
+		if reportKey == "" {
+			reportKey = fmt.Sprintf("network:%06d", index+1)
+		}
 		mkDetails := func(extra map[string]any) map[string]any {
 			details := map[string]any{
+				"local_ip":     observation.localIP,
+				"local_port":   observation.localPort,
 				"remote_ip":    remoteIP,
 				"remote_port":  observation.remotePort,
-				"process":      observation.processName,
-				"process_path": observation.processPath,
-				"pid":          observation.pid,
+				"protocol":     map[bool]string{true: observation.protocol, false: "tcp"}[observation.protocol != ""],
+				"socket_state": observation.status,
+			}
+			if observation.processName != "" {
+				details["process"] = observation.processName
+			}
+			if observation.processPath != "" {
+				details["process_path"] = observation.processPath
+			}
+			if observation.pid > 0 {
+				details["pid"] = observation.pid
 			}
 			for key, value := range extra {
 				details[key] = value
 			}
 			return details
 		}
+		attachIdentity := func(f *core.Finding) {
+			if observation.pid > 0 {
+				pid := observation.pid
+				f.ProcessID = &pid
+			}
+			if observation.processStartTime != nil {
+				start := observation.processStartTime.UTC()
+				f.ProcessStartTime = &start
+			}
+			if !observation.observedAt.IsZero() {
+				observedAt := observation.observedAt.UTC()
+				f.ObservedAt = &observedAt
+			}
+			f.RawObservationID = reportKey
+			f.ProcessName = observation.processName
+			f.ExecutablePath = observation.processPath
+			f.ProcessMetadataUnavailable = append([]string(nil), observation.processMetadataUnavailable...)
+		}
 
 		if badIPs[strings.ToLower(remoteIP)] {
 			if !reported[reportKey] {
 				reported[reportKey] = true
+				description := "The established TCP peer IP " + remoteIP + " matched the local threat-intelligence set."
+				if observation.processName != "" {
+					description = "The established TCP peer IP " + remoteIP + " matched the local threat-intelligence set for process '" + observation.processName + "'."
+				}
 				f := core.NewFinding(moduleName, core.RiskCritical,
 					"Established TCP peer IP matched local threat-intelligence set: "+remoteIP,
-					"The established TCP peer IP "+remoteIP+" matched the local threat-intelligence set for process '"+observation.processName+"'.")
+					description)
 				f.Kind = "network.threat_intel_peer"
 				f.EvidenceClass = core.EvidenceAnomaly
 				f.Confidence = 95
 				f.Details = mkDetails(nil)
+				attachIdentity(&f)
 				f.Remediation = "Verify the local intelligence entry and preserve relevant process and network evidence for investigation."
 				findings = append(findings, f)
 			}
 			continue
 		}
 
-		torKey := "tor:" + remoteIP
+		torKey := reportKey + ":tor"
 		if torExits[strings.ToLower(remoteIP)] && !reported[torKey] {
 			reported[torKey] = true
+			description := "The established TCP peer IP " + remoteIP + " appears in the local Tor exit list; this is investigative context only."
+			if observation.processName != "" {
+				description = "The established TCP peer IP " + remoteIP + " appears in the local Tor exit list for process '" + observation.processName + "'; this is investigative context only."
+			}
 			f := core.NewFinding(moduleName, core.RiskInfo,
 				"Established TCP peer IP matched Tor exit list: "+remoteIP,
-				"The established TCP peer IP "+remoteIP+" appears in the local Tor exit list for process '"+observation.processName+"'; this is investigative context only.")
+				description)
 			f.Kind = "network.tor_exit_peer"
 			f.EvidenceClass = core.EvidenceContext
 			f.Confidence = 55
 			f.Details = mkDetails(map[string]any{"tor_exit_node": true})
-			f.Remediation = "Verify whether this process's Tor peer is expected and preserve relevant network context."
+			attachIdentity(&f)
+			f.Remediation = "Verify whether this Tor peer is expected and preserve relevant network context."
+			if observation.processName != "" {
+				f.Remediation = "Verify whether this process's Tor peer is expected and preserve relevant network context."
+			}
 			findings = append(findings, f)
 		}
 
@@ -191,6 +333,7 @@ func analyseConnections(observations []connectionObservation, badIPs, torExits m
 			f.EvidenceClass = core.EvidenceAnomaly
 			f.Confidence = 85
 			f.Details = mkDetails(nil)
+			attachIdentity(&f)
 			f.Remediation = "Verify the process invocation and preserve its command-line and network evidence for investigation."
 			findings = append(findings, f)
 			continue
@@ -205,6 +348,7 @@ func analyseConnections(observations []connectionObservation, badIPs, torExits m
 			f.EvidenceClass = core.EvidenceAnomaly
 			f.Confidence = 70
 			f.Details = mkDetails(nil)
+			attachIdentity(&f)
 			f.Remediation = "Verify the script source and remote peer, and preserve relevant process and network evidence."
 			findings = append(findings, f)
 			continue
@@ -229,9 +373,10 @@ func analyseConnections(observations []connectionObservation, badIPs, torExits m
 				signatureDetails["signature_revoked"] = observation.signature.revoked
 			}
 			f.Details = mkDetails(signatureDetails)
+			attachIdentity(&f)
 			f.Remediation = "Verify this software and its remote peer are expected, and preserve relevant evidence if they are not."
 			findings = append(findings, f)
 		}
 	}
-	return findings
+	return findings, nil
 }

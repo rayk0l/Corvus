@@ -3,30 +3,107 @@
 package collectorutil
 
 import (
+	"context"
 	"net"
 	"os"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/shirou/gopsutil/v4/process"
 )
 
 // ProcInfo is the minimal identity of a PID's owner process.
 type ProcInfo struct {
-	Name string
-	Exe  string
-	PID  int32
+	Name                       string
+	Exe                        string
+	PID                        int32
+	StartTime                  *time.Time
+	ProcessMetadataUnavailable []string
+}
+
+type procMetadata interface {
+	Name(context.Context) (string, error)
+	Exe(context.Context) (string, error)
+	CreateTime(context.Context) (int64, error)
+}
+
+type procFactory func(context.Context, int32) (procMetadata, error)
+
+type systemProcMetadata struct{ process *process.Process }
+
+func (p systemProcMetadata) Name(ctx context.Context) (string, error) {
+	return p.process.NameWithContext(ctx)
+}
+
+func (p systemProcMetadata) Exe(ctx context.Context) (string, error) {
+	return p.process.ExeWithContext(ctx)
+}
+
+func (p systemProcMetadata) CreateTime(ctx context.Context) (int64, error) {
+	return p.process.CreateTimeWithContext(ctx)
+}
+
+func newSystemProcMetadata(ctx context.Context, pid int32) (procMetadata, error) {
+	p, err := process.NewProcessWithContext(ctx, pid)
+	if err != nil {
+		return nil, err
+	}
+	return systemProcMetadata{process: p}, nil
 }
 
 // GetProcessInfo resolves a PID; missing/access-denied processes yield
 // "Unknown" instead of an error so scans degrade gracefully.
 func GetProcessInfo(pid int32) ProcInfo {
-	p, err := process.NewProcess(pid)
-	if err != nil {
-		return ProcInfo{Name: "Unknown", PID: pid}
+	info := LookupProcessInfo(context.Background(), pid)
+	if info.Name == "" {
+		info.Name = "Unknown"
 	}
-	name, _ := p.Name()
-	exe, _ := p.Exe()
-	return ProcInfo{Name: name, Exe: exe, PID: pid}
+	return info
+}
+
+// LookupProcessInfo resolves independently available process metadata without
+// substituting values for fields that could not be observed.
+func LookupProcessInfo(ctx context.Context, pid int32) ProcInfo {
+	return lookupProcessInfo(ctx, pid, newSystemProcMetadata)
+}
+
+func lookupProcessInfo(ctx context.Context, pid int32, factory procFactory) ProcInfo {
+	info := ProcInfo{PID: pid}
+	p, err := factory(ctx, pid)
+	if err != nil {
+		info.ProcessMetadataUnavailable = []string{"executable_path", "process_name", "process_start_time"}
+		return info
+	}
+	if startMS, err := p.CreateTime(ctx); err == nil && startMS > 0 {
+		start := time.UnixMilli(startMS).UTC()
+		info.StartTime = &start
+	} else {
+		info.ProcessMetadataUnavailable = append(info.ProcessMetadataUnavailable, "process_start_time")
+	}
+	if name, err := p.Name(ctx); err == nil && name != "" {
+		info.Name = name
+	} else {
+		info.ProcessMetadataUnavailable = append(info.ProcessMetadataUnavailable, "process_name")
+	}
+	if exe, err := p.Exe(ctx); err == nil && exe != "" {
+		info.Exe = exe
+	} else {
+		info.ProcessMetadataUnavailable = append(info.ProcessMetadataUnavailable, "executable_path")
+	}
+	if info.StartTime != nil {
+		fresh, err := factory(ctx, pid)
+		if err != nil {
+			info.Name, info.Exe, info.StartTime = "", "", nil
+			info.ProcessMetadataUnavailable = append(info.ProcessMetadataUnavailable, "process_identity")
+		} else if verifiedMS, err := fresh.CreateTime(ctx); err != nil || verifiedMS <= 0 ||
+			!info.StartTime.Equal(time.UnixMilli(verifiedMS).UTC()) {
+			info.Name, info.Exe, info.StartTime = "", "", nil
+			info.ProcessMetadataUnavailable = append(info.ProcessMetadataUnavailable, "process_identity")
+		}
+	}
+	sort.Strings(info.ProcessMetadataUnavailable)
+	return info
 }
 
 // IsPrivateIP reports whether ip is loopback/private/reserved/link-local.

@@ -17,7 +17,8 @@ corvus.exe -list-modules
 ```
 
 Outputs: `corvus_report_<ts>.html` (dark dashboard, self-contained) and
-`.json` (machine-readable, diff-friendly).
+`.json` (machine-readable, diff-friendly). Report schema 3.1 adds optional,
+source-qualified process identity and observation-time fields.
 
 ## Deployment layout
 
@@ -71,8 +72,9 @@ listed certificates lose their trusted-signature benefits during scans.
 | memscan | ✓ | – | RWX regions, JIT allowlist, trusted downgrade |
 
 The **correlation engine** is currently limited to constrained, factual
-host-level observations. Entity-linked attack stories remain suspended pending
-reliable identity or other linkage.
+host-level observations. Process-instance linkage and evidence-dependence
+primitives are available, but entity-linked attack stories remain suspended
+until individual rules satisfy their evidence and relationship gates.
 
 ## False-positive philosophy
 
@@ -80,7 +82,8 @@ reliable identity or other linkage.
   suppressed or downgraded to INFO with an explicit reason.
 - Installer-framework awareness (NSIS/Inno/InstallShield/…) — compressed
   payloads are by design.
-- Per-name and per-hash deduplication; confidence 0-100 per finding.
+- Collector-specific deduplication preserves distinct process instances and raw
+  observations; confidence 0-100 per finding.
 - Existence-only credential checks — secret values are NEVER read.
 - Read-only scan: Corvus never modifies system state.
 

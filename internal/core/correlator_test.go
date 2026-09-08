@@ -3,6 +3,7 @@ package core
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func correlationTestFinding(module, kind string, risk RiskLevel, class EvidenceClass, confidence int, title string) Finding {
@@ -96,6 +97,51 @@ func TestCorrelateBroadProcessSyntaxAndScheduledTaskRemainUnrelated(t *testing.T
 				t.Fatalf("unrelated supporting observations manufactured verdict %s", got.Verdict)
 			}
 		})
+	}
+}
+
+func TestProcessNetworkCorrelationIdentityGates(t *testing.T) {
+	start := time.Date(2026, 9, 8, 10, 0, 0, 0, time.UTC)
+	otherStart := start.Add(time.Second)
+	observed := start.Add(time.Minute)
+	pid := int32(42)
+	otherPID := int32(43)
+
+	processFinding := Finding{Module: "process_scanner", ProcessID: &pid, ProcessStartTime: &start, ObservedAt: &observed, RawObservationID: "process:000001"}
+	linkedNetwork := Finding{Module: "network_scanner", ProcessID: &pid, ProcessStartTime: &start, ObservedAt: &observed, RawObservationID: "network:000001"}
+	if got := correlationProcessLinkage(processFinding, linkedNetwork); got != ProcessLinked {
+		t.Fatalf("compatible process/network identity = %s, want LINKED", got)
+	}
+	if correlationInputsMayBeDependent([]Finding{processFinding, linkedNetwork}) {
+		t.Fatal("linked process/network views were treated as proven dependent")
+	}
+	linkedNetwork.RawObservationID = processFinding.RawObservationID
+	if !correlationInputsMayBeDependent([]Finding{processFinding, linkedNetwork}) {
+		t.Fatal("shared raw observation was not treated as dependent")
+	}
+	linkedNetwork.RawObservationID = "network:000001"
+
+	pidReuse := linkedNetwork
+	pidReuse.ProcessStartTime = &otherStart
+	if got := correlationProcessLinkage(processFinding, pidReuse); got != ProcessNotLinked {
+		t.Fatalf("PID reuse identity = %s, want NOT_LINKED", got)
+	}
+
+	pidOnly := linkedNetwork
+	pidOnly.ProcessStartTime = nil
+	if got := correlationProcessLinkage(processFinding, pidOnly); got != ProcessLinkageIndeterminate {
+		t.Fatalf("PID-only identity = %s, want INDETERMINATE", got)
+	}
+
+	differentPID := linkedNetwork
+	differentPID.ProcessID = &otherPID
+	if got := correlationProcessLinkage(processFinding, differentPID); got != ProcessNotLinked {
+		t.Fatalf("different PID identity = %s, want NOT_LINKED", got)
+	}
+
+	basenameOnly := Finding{Module: "network_scanner", ProcessName: "powershell.exe", ExecutablePath: processFinding.ExecutablePath}
+	if got := correlationProcessLinkage(Finding{Module: "process_scanner", ProcessName: "powershell.exe"}, basenameOnly); got != ProcessLinkageIndeterminate {
+		t.Fatalf("basename-only identity = %s, want INDETERMINATE", got)
 	}
 }
 
