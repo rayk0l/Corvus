@@ -36,6 +36,9 @@ for Go 1.25 build and release entry points. Keep reports, keys, caches, and
 engineering evidence out of Git as described in
 [Local and Private Data](docs/operations/local-data.md).
 
+The reproducible schema 3.1 clean-host measurement workflow is documented in
+[Clean-host baseline protocol](docs/validation/clean-host-baseline.md).
+
 ## Content packs
 
 Corvus only consumes content from the local `sigpack/` directory. The scanner
