@@ -9,7 +9,10 @@
 package wintrust
 
 import (
+	"encoding/hex"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -39,6 +42,12 @@ type guid struct {
 var actionGenericVerifyV2 = guid{
 	0x00AAC56B, 0xCD44, 0x11D0,
 	[8]byte{0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE},
+}
+
+// DRIVER_ACTION_VERIFY identifies the system and driver catalog database.
+var driverActionVerify = guid{
+	0xF750E6C3, 0x38EE, 0x11D1,
+	[8]byte{0x85, 0xE5, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE},
 }
 
 const (
@@ -113,24 +122,43 @@ func verifyEmbedded(path string, hFile syscall.Handle) bool {
 		uintptr(unsafe.Pointer(&actionGenericVerifyV2)),
 		uintptr(unsafe.Pointer(&wd)),
 	)
+	// PUnionData is a uintptr, so the GC cannot follow it back to fi.
+	runtime.KeepAlive(fi)
+	runtime.KeepAlive(wd)
 	return hr == 0
 }
 
 // verifyCatalog resolves the file's security-catalog membership and
 // verifies through it (how most Windows built-ins are signed).
 func verifyCatalog(path string, hFile syscall.Handle) bool {
+	// Windows catalogs can index a member under SHA-256 or the platform
+	// default hash algorithm. Trust is still decided by WinVerifyTrust.
+	return verifyCatalogWithAlgorithm(path, hFile, "SHA256") ||
+		verifyCatalogWithAlgorithm(path, hFile, "")
+}
+
+func verifyCatalogWithAlgorithm(path string, hFile syscall.Handle, hashAlgorithm string) bool {
 	var hCatAdmin uintptr
+	var algorithm *uint16
+	if hashAlgorithm != "" {
+		algorithm = utf16Ptr(hashAlgorithm)
+	}
 	if r, _, _ := procAcquireContext2.Call(
 		uintptr(unsafe.Pointer(&hCatAdmin)),
-		0, 0, 0, 0,
+		uintptr(unsafe.Pointer(&driverActionVerify)), uintptr(unsafe.Pointer(algorithm)), 0, 0,
 	); r == 0 {
 		return false
 	}
+	runtime.KeepAlive(algorithm)
 	defer procReleaseContext.Call(hCatAdmin, 0)
 
-	const sha256Len = 32
-	hash := make([]byte, sha256Len)
-	cbHash := uint32(len(hash))
+	var cbHash uint32
+	if r, _, _ := procCalcHashFromFileHnd2.Call(
+		hCatAdmin, uintptr(hFile), uintptr(unsafe.Pointer(&cbHash)), 0, 0,
+	); r == 0 || cbHash == 0 || cbHash > 64 {
+		return false
+	}
+	hash := make([]byte, cbHash)
 	r2, _, _ := procCalcHashFromFileHnd2.Call(
 		hCatAdmin,
 		uintptr(hFile),
@@ -138,20 +166,28 @@ func verifyCatalog(path string, hFile syscall.Handle) bool {
 		uintptr(unsafe.Pointer(&hash[0])),
 		0,
 	)
-	if r2 == 0 || cbHash == 0 {
+	if r2 == 0 || cbHash == 0 || int(cbHash) > len(hash) {
 		return false
 	}
+	hash = hash[:cbHash]
+	memberTag := utf16Ptr(strings.ToUpper(hex.EncodeToString(hash)))
 	var hCatInfo uintptr
+	defer func() {
+		if hCatInfo != 0 {
+			procReleaseCatalogContext.Call(hCatAdmin, hCatInfo, 0)
+		}
+	}()
 	for {
-		prev := hCatInfo
 		hr, _, _ := procEnumCatalogFromHash.Call(
 			hCatAdmin,
 			uintptr(unsafe.Pointer(&hash[0])),
 			uintptr(cbHash),
-			prev, // previous; 0 on first call
 			0,
+			uintptr(unsafe.Pointer(&hCatInfo)),
 		)
 		if hr == 0 {
+			// Enumeration releases the previous context on its final call.
+			hCatInfo = 0
 			break
 		}
 		hCatInfo = hr
@@ -166,7 +202,6 @@ func verifyCatalog(path string, hFile syscall.Handle) bool {
 			continue
 		}
 
-		memberTag := utf16Ptr(filepath.Base(path))
 		memberPath := utf16Ptr(path)
 		var ci2 wintrustCatalogInfo
 		ci2.CbStruct = uint32(unsafe.Sizeof(ci2))
@@ -177,7 +212,8 @@ func verifyCatalog(path string, hFile syscall.Handle) bool {
 		ci2.HMemberFile = hFile
 		ci2.PbCalculatedFileHash = &hash[0]
 		ci2.CbCalculatedFileHash = cbHash
-		ci2.PCatalogContext = hCatInfo
+		// pcCatalogContext is a PCCTL_CONTEXT, not the HCATINFO handle.
+		// The catalog file path supplies the catalog to WinVerifyTrust.
 		ci2.HCatAdmin = hCatAdmin
 
 		var wd wintrustData
@@ -193,7 +229,11 @@ func verifyCatalog(path string, hFile syscall.Handle) bool {
 			uintptr(unsafe.Pointer(&actionGenericVerifyV2)),
 			uintptr(unsafe.Pointer(&wd)),
 		)
-		procReleaseCatalogContext.Call(hCatAdmin, hCatInfo, 0)
+		runtime.KeepAlive(ci2)
+		runtime.KeepAlive(wd)
+		runtime.KeepAlive(hash)
+		runtime.KeepAlive(memberTag)
+		runtime.KeepAlive(memberPath)
 		if hr2 == 0 {
 			return true
 		}

@@ -15,6 +15,7 @@ package wintrust
 // "" — callers must treat empty CN as "unknown", never as a negative.
 
 import (
+	"runtime"
 	"syscall"
 	"unsafe"
 )
@@ -147,6 +148,9 @@ func openEmbeddedSigner(path string) (signerContext, bool) {
 		uintptr(unsafe.Pointer(&ci)),
 		0,
 	)
+	// Serial.PB and Issuer.PB are uintptrs into buf; keep their backing
+	// storage alive until the native lookup has returned.
+	runtime.KeepAlive(buf)
 	if pcc == 0 {
 		sc.release() // store+msg acquired above; pcc still unset
 		return signerContext{}, false

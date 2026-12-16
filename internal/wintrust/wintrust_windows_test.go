@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"syscall"
 	"testing"
 )
 
@@ -42,6 +43,48 @@ func TestUnsignedTempFile(t *testing.T) {
 	res := CheckFileSignature(p)
 	if res.Signed || res.Trusted {
 		t.Errorf("unsigned temp file must not verify, got %+v", res)
+	}
+}
+
+func TestCatalogSignedWindowsFiles(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows catalog verification")
+	}
+	for _, path := range []string{`C:\Windows\System32\kernel32.dll`} {
+		f, err := os.Open(path)
+		if err != nil {
+			t.Logf("cannot open catalog fixture %s: %v", path, err)
+			continue
+		}
+		trusted := verifyCatalog(path, syscall.Handle(f.Fd()))
+		f.Close()
+		if !trusted {
+			t.Errorf("catalog-signed Windows file was not verified: %s", path)
+		}
+	}
+}
+
+func TestDefenderSignedWindowsFiles(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows signature verification")
+	}
+	programData := os.Getenv("ProgramData")
+	if programData == "" {
+		t.Skip("ProgramData is unavailable")
+	}
+	paths, err := filepath.Glob(filepath.Join(programData,
+		"Microsoft", "Windows Defender", "Platform", "*", "MpRtp.dll"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) == 0 {
+		t.Skip("Defender fixture unavailable")
+	}
+	for _, path := range paths {
+		res := CheckFileSignature(path)
+		if !res.Signed || !res.Trusted {
+			t.Errorf("signed Defender file was not verified: %s: %+v", path, res)
+		}
 	}
 }
 
