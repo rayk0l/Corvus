@@ -30,6 +30,7 @@ a{color:var(--accent)}
 header{display:flex;flex-wrap:wrap;gap:28px;align-items:center;
   padding-bottom:24px;margin-bottom:26px;
   animation:glassReveal .6s var(--ease) .05s both}
+.coverage-note{color:var(--muted);font-size:13px;margin:-16px 0 24px}
 .brand h1{font-family:'Geist Pixel',var(--font-mono);font-size:24px;
   letter-spacing:-0.02em;text-transform:uppercase;color:var(--text);
   display:flex;align-items:center;gap:12px;font-weight:400}
@@ -48,7 +49,7 @@ header{display:flex;flex-wrap:wrap;gap:28px;align-items:center;
   animation:glassReveal .6s var(--ease) .08s both}
 .ring svg{transform:rotate(-90deg)}
 .ring .track{fill:none;stroke:rgba(255,255,255,.12);stroke-width:11}
-.ring .arc{fill:none;stroke-width:11;stroke-linecap:round;
+.ring .arc{fill:none;stroke:var(--ok);stroke-width:11;stroke-linecap:round;
   filter:drop-shadow(0 0 6px rgba(255,255,255,.25))}
 .ring.ok .arc{stroke:var(--ok)}   .ring.good .arc{stroke:#d8b13c}
 .ring.warn .arc{stroke:var(--high)} .ring.crit .arc{stroke:var(--critical)}
@@ -56,6 +57,12 @@ header{display:flex;flex-wrap:wrap;gap:28px;align-items:center;
   align-items:center;justify-content:center}
 .ring .val b{font-size:34px;line-height:1.05;font-family:var(--font-mono)}
 .ring .val span{font-size:12.5px;color:var(--muted)}
+.assessment{margin-left:auto;min-width:210px;padding:14px 18px;
+  border:1px solid var(--border);border-radius:16px;background:var(--glass)}
+.assessment span,.assessment small{display:block;color:var(--muted);font-size:12.5px}
+.assessment b{display:block;font-size:20px;margin:3px 0}
+.assessment.ok b{color:var(--ok)} .assessment.warn b{color:var(--high)}
+.assessment.crit b{color:var(--critical)} .assessment.good b{color:var(--medium)}
 
 .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));
   gap:14px;margin-bottom:30px;
@@ -72,9 +79,36 @@ header{display:flex;flex-wrap:wrap;gap:28px;align-items:center;
 .card.critical b{color:var(--critical)} .card.high b{color:var(--high)}
 .card.medium b{color:var(--medium)}     .card.info b{color:var(--info)}
 
-.statusgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));
-  gap:8px}
-.statusitem{display:grid;grid-template-columns:1fr auto;gap:4px 12px;
+.sectionheading{display:flex;align-items:baseline;justify-content:space-between;
+  flex-wrap:wrap;gap:4px 20px;margin-bottom:14px}
+.sectionheading h2{margin-bottom:0}
+.sectionheading p{color:var(--muted);font-size:13.5px}
+.summarygrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+.summarycard{--tone:var(--info);min-width:0;min-height:190px;padding:18px 20px;
+  border:1px solid var(--border);border-top:2px solid var(--tone);
+  border-radius:16px;background:linear-gradient(155deg,rgba(43,47,56,.72),rgba(22,25,31,.76));
+  box-shadow:0 12px 30px rgba(0,0,0,.12)}
+.summarycard.limits{--tone:var(--medium)}
+.summarycard.actions{--tone:var(--ok)}
+.summarycardhead{display:flex;align-items:flex-start;gap:11px;margin-bottom:17px}
+.summaryindex{flex:none;color:var(--tone);font:12px/1.5 var(--font-mono);
+  border:1px solid currentColor;border-radius:7px;padding:2px 6px}
+.summarycard h3{font-size:14.5px;line-height:1.4;font-weight:650}
+.summarylist{list-style:none;display:grid;gap:11px}
+.summarylist li{min-width:0;padding-left:12px;border-left:2px solid var(--border);
+  color:#e1e5eb;font-size:13.5px;line-height:1.55;
+  overflow-wrap:break-word;word-break:normal}
+.summarylist li small{display:block;color:var(--muted);font-size:12px;margin-top:3px}
+.scopebar{display:flex;align-items:center;flex-wrap:wrap;gap:8px 16px;
+  margin-top:12px;padding:10px 15px;border:1px solid var(--border);
+  border-radius:12px;background:var(--glass2);color:var(--muted);font-size:12.5px}
+.scopebar strong{color:var(--text);font-size:12.5px}
+.scopebar span{overflow-wrap:break-word}
+
+.statusgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));
+  gap:10px}
+.statusitem{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 12px;
+  min-width:0;
   padding:10px 13px;border:1px solid var(--border);border-radius:12px;
   background:var(--glass2);font-size:12.5px}
 .statusname{overflow-wrap:anywhere}.statusvalue{font-family:var(--font-mono);
@@ -83,6 +117,11 @@ header{display:flex;flex-wrap:wrap;gap:28px;align-items:center;
 .statusitem.failed .statusvalue,.statusitem.partial .statusvalue{color:var(--critical)}
 .statusitem.unsupported .statusvalue{color:var(--medium)}
 .statuserror{grid-column:1/-1;color:var(--muted);overflow-wrap:anywhere}
+.metricstable{grid-column:1/-1;border-collapse:collapse;margin-top:6px;
+  width:100%;table-layout:fixed}
+.metricstable td{padding:3px 6px;border-top:1px solid var(--border);vertical-align:top}
+.metricstable td:first-child{width:35%;color:var(--muted);overflow-wrap:break-word}
+.metricstable td:last-child{font-family:var(--font-mono);overflow-wrap:anywhere}
 
 section{margin-bottom:34px}
 h2{font-family:'Geist Pixel',var(--font-mono);font-size:15px;
@@ -195,6 +234,12 @@ section>details.modgroup:nth-of-type(12){animation-delay:.70s}
 .dtable td.k{width:190px;color:var(--muted);background:rgba(255,255,255,.06);
   font-family:var(--font-mono);font-size:12.5px}
 .dtable td.v.remed{color:var(--ok)}
+.actionbox{margin-top:14px;padding:14px 18px;border:1px solid rgba(61,211,126,.35);
+  border-radius:10px;background:rgba(61,211,126,.06);min-width:0}
+.actionbox strong{display:block;color:var(--ok);font-size:12px;letter-spacing:.04em;
+  text-transform:uppercase;margin-bottom:8px}
+.actionbox ol{margin:0;padding-left:22px;color:var(--text);line-height:1.55}
+.actionbox li{margin:5px 0;overflow-wrap:break-word;word-break:normal}
 .mitrelink{display:inline-block;background:rgba(88,166,255,.13);
   color:var(--info);border:1px solid rgba(88,166,255,.35);border-radius:999px;
   padding:2px 11px;font-size:12.5px;text-decoration:none;
@@ -207,7 +252,13 @@ footer{color:var(--muted);font-size:13.5px;border-top:1px solid var(--border);
   flex-wrap:wrap;gap:8px}
 .empty{padding:26px;text-align:center;color:var(--muted)}
 
+@media (max-width:850px){
+  .summarygrid{grid-template-columns:1fr}
+  .summarycard{min-height:0}
+}
+
 @media (max-width:480px){
+  .summarycard{padding:16px}
   .fcard>summary{align-items:flex-start;flex-wrap:wrap}
   .ftitle{flex:1 0 100%}
   .fconf{margin-left:0}

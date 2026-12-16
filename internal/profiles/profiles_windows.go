@@ -1,0 +1,87 @@
+//go:build windows
+
+package profiles
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/rayk0l/corvus/internal/core"
+	"golang.org/x/sys/windows/registry"
+)
+
+const profileList = `SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList`
+
+// Discover enumerates configured user profiles from the local registry.
+// It opens no hive for writing and never loads a hive into the system registry.
+func Discover(ctx context.Context) ([]core.UserProfile, error) {
+	root, err := registry.OpenKey(registry.LOCAL_MACHINE, profileList, registry.ENUMERATE_SUB_KEYS)
+	if err != nil {
+		return nil, fmt.Errorf("open ProfileList: %w", err)
+	}
+	defer root.Close()
+	sids, err := root.ReadSubKeyNames(-1)
+	if err != nil {
+		return nil, fmt.Errorf("enumerate ProfileList: %w", err)
+	}
+	var out []core.UserProfile
+	for _, sid := range sids {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
+		if !strings.HasPrefix(sid, "S-1-5-21-") && !strings.HasPrefix(sid, "S-1-12-1-") {
+			continue
+		}
+		key, err := registry.OpenKey(root, sid, registry.QUERY_VALUE)
+		if err != nil {
+			out = append(out, core.UserProfile{SID: sid})
+			continue
+		}
+		path, valueType, readErr := key.GetStringValue("ProfileImagePath")
+		key.Close()
+		if readErr != nil || path == "" {
+			out = append(out, core.UserProfile{SID: sid})
+			continue
+		}
+		if valueType == registry.EXPAND_SZ {
+			path, err = registry.ExpandString(path)
+			if err != nil {
+				out = append(out, core.UserProfile{SID: sid})
+				continue
+			}
+		}
+		path = filepath.Clean(path)
+		profile := core.UserProfile{SID: sid, Path: path, HivePath: filepath.Join(path, "NTUSER.DAT")}
+		st, statErr := os.Stat(path)
+		if statErr == nil && st.IsDir() {
+			_, err = os.ReadDir(path)
+			profile.Accessible = err == nil
+		}
+		loaded, loadedErr := registry.OpenKey(registry.USERS, sid, registry.QUERY_VALUE)
+		if loadedErr == nil {
+			profile.HiveLoaded = true
+			loaded.Close()
+		}
+		profile.NotPresent = profileNotPresent(statErr, loadedErr)
+		if profile.NotPresent {
+			out = append(out, profile)
+			continue
+		}
+		if hive, err := OpenHive(profile); err == nil {
+			profile.HiveAccessible = true
+			hive.Close()
+		}
+		out = append(out, profile)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].SID < out[j].SID })
+	return out, nil
+}
+
+func profileNotPresent(statErr, loadedErr error) bool {
+	return errors.Is(statErr, os.ErrNotExist) && errors.Is(loadedErr, registry.ErrNotExist)
+}

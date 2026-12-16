@@ -7,7 +7,9 @@ const (
 	VerdictSuspiciousActivity Verdict = "SUSPICIOUS_ACTIVITY"
 	VerdictLikelyCompromised  Verdict = "LIKELY_COMPROMISED"
 	VerdictCompromised        Verdict = "COMPROMISED"
-	VerdictInconclusive       Verdict = "INCONCLUSIVE"
+	VerdictLimitedVisibility  Verdict = "LIMITED_VISIBILITY"
+	// VerdictInconclusive is accepted when reading historical reports.
+	VerdictInconclusive Verdict = "INCONCLUSIVE"
 
 	// Deprecated compatibility aliases. New code and documentation should use
 	// the explicit assessment names above.
@@ -88,6 +90,7 @@ func findingVerdict(f Finding) Verdict {
 func Assess(results []Result, contentReady, timedOut bool) Assessment {
 	required, earned := 0, 0.0
 	complete := contentReady && !timedOut
+	assessmentCoverageSufficient := complete
 	verdict := VerdictNoIndicators
 
 	for _, r := range results {
@@ -99,8 +102,12 @@ func Assess(results []Result, contentReady, timedOut bool) Assessment {
 			case StatusPartial:
 				earned += 0.5
 				complete = false
+				if !r.AssessmentCoverageSufficient {
+					assessmentCoverageSufficient = false
+				}
 			default:
 				complete = false
+				assessmentCoverageSufficient = false
 			}
 		}
 
@@ -113,8 +120,8 @@ func Assess(results []Result, contentReady, timedOut bool) Assessment {
 	if required > 0 {
 		coverage = earned / float64(required) * 100
 	}
-	if verdict == VerdictNoIndicators && !complete {
-		verdict = VerdictInconclusive
+	if verdict == VerdictNoIndicators && !assessmentCoverageSufficient {
+		verdict = VerdictLimitedVisibility
 	}
 	return Assessment{Verdict: verdict, Coverage: coverage, Complete: complete}
 }

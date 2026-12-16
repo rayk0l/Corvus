@@ -27,16 +27,54 @@ const htmlBody = `<!DOCTYPE html>
       <span class="bbadge">0101</span> ·
       {{printf "%.1f" .R.Duration}}s · {{.R.Profile}} · pack {{.R.ContentPack.Version}}</div>
   </div>
-  <div class="ring {{.VerdictClass}}" role="img"
-       aria-label="Scan coverage {{printf "%.0f" .R.Coverage}} percent, verdict {{.VerdictLabel}}">
+  <div class="assessment {{.VerdictClass}}">
+    <span>Assessment</span><b>{{.VerdictLabel}}</b>
+    {{if eq .R.ExecutionStatus "stopped"}}<small>Scan stopped early{{if .StopReasonLabel}} ({{.StopReasonLabel}}){{end}}</small>{{else if eq .R.ExecutionStatus "finished"}}<small>Scan run finished{{if not .R.Complete}}; visibility gaps remain below{{end}}</small>{{else if eq .R.ExecutionStatus "unfinished"}}<small>Last saved checkpoint; scan did not finish</small>{{else if .R.Complete}}<small>Scan complete</small>{{else}}<small>Scan completion unknown; visibility gaps remain below</small>{{end}}
+  </div>
+  <div class="ring" role="img"
+       aria-label="Collector completion {{printf "%.1f" .R.Coverage}} percent; not scan progress">
     <svg width="132" height="132" viewBox="0 0 120 120" aria-hidden="true">
       <circle class="track" cx="60" cy="60" r="52"/>
       <circle class="arc" cx="60" cy="60" r="52"
         stroke-dasharray="{{printf "%.0f" (ringLen .R.Coverage)}} 999"/>
     </svg>
-    <div class="val"><b>{{printf "%.0f" .R.Coverage}}%</b><span>{{.VerdictLabel}}</span></div>
+    <div class="val"><b>{{printf "%.1f" .R.Coverage}}%</b><span>Collector completion</span></div>
   </div>
 </header>
+<p class="coverage-note">Collector completion measures source coverage, not live scan progress or the share of files examined. A finished scan can have visibility gaps.</p>
+
+<section class="summarysection" aria-label="Assessment summary">
+  <div class="sectionheading"><h2>Assessment summary</h2>
+    <p>Evidence, visibility, and next checks for this endpoint.</p></div>
+  <div class="summarygrid">
+    <article class="summarycard evidence">
+      <div class="summarycardhead"><span class="summaryindex">01</span><h3>Strongest supporting evidence</h3></div>
+      <ul class="summarylist">
+        {{range .TopEvidence}}<li><span>{{.Title}}</span><small>{{.EvidenceClass.Label}} · confidence {{.Confidence}}</small></li>
+        {{else}}<li>No assessment-eligible evidence was reported.</li>{{end}}
+      </ul>
+    </article>
+    <article class="summarycard limits">
+      <div class="summarycardhead"><span class="summaryindex">02</span><h3>Critical visibility limits</h3></div>
+      <ul class="summarylist">
+        {{range .VisibilityLimits}}<li>{{.}}</li>
+        {{else}}<li>No critical collector limitation reported.</li>{{end}}
+      </ul>
+    </article>
+    <article class="summarycard actions">
+      <div class="summarycardhead"><span class="summaryindex">03</span><h3>Verification-focused next actions</h3></div>
+      <ul class="summarylist">{{range .NextActions}}<li>{{.}}</li>{{end}}</ul>
+    </article>
+  </div>
+  <div class="scopebar" aria-label="Measured scan scope">
+    <strong>Measured scope</strong>
+    <span>Profiles: {{.R.ScanScope.Profiles.Attempted}} attempted · {{.R.ScanScope.Profiles.Unavailable}} unavailable{{if .R.ScanScope.Profiles.NotPresent}} · {{.R.ScanScope.Profiles.NotPresent}} no local profile{{end}}</span>
+    <span>User hives: {{.R.ScanScope.Hives.Attempted}} attempted · {{.R.ScanScope.Hives.Unavailable}} unavailable{{if .R.ScanScope.Hives.NotPresent}} · {{.R.ScanScope.Hives.NotPresent}} no local hive{{end}}</span>
+    <span>File roots: {{.R.ScanScope.FileRoots.Attempted}} attempted · {{.R.ScanScope.FileRoots.Unavailable}} unavailable{{if eq .R.ScanScope.FileRootPolicy "fixed_drive_letters"}} · fixed local drive letters{{end}}</span>
+    {{if .RootExclusions}}<span>Excluded roots: {{.RootExclusions}}</span>{{end}}
+    {{if .R.ResourceThrottleEvents}}<span>Resource throttling: {{.R.ResourceThrottleEvents}} adjustment(s)</span>{{end}}
+  </div>
+</section>
 
 <div class="cards">
   <div class="card critical"><b>{{.Confirmed}}</b><span>Confirmed indicators</span></div>
@@ -48,11 +86,14 @@ const htmlBody = `<!DOCTYPE html>
 <section aria-label="Collector coverage">
   <h2>Collector coverage</h2>
   <div class="statusgrid">
-  {{range .R.Collectors}}
+  {{range .Collectors}}
     <div class="statusitem {{.Status}}">
       <span class="statusname">{{.Scanner}}</span>
       <span class="statusvalue">{{.Status}}</span>
       {{if .Error}}<span class="statuserror">{{.Error}}</span>{{end}}
+      {{if .MetricRows}}<table class="metricstable"><tbody>{{range .MetricRows}}
+        <tr><td>{{.Key}}</td><td>{{.Val}}</td></tr>
+      {{end}}</tbody></table>{{end}}
     </div>
   {{end}}
   </div>
@@ -115,9 +156,14 @@ const htmlBody = `<!DOCTYPE html>
         {{end}}
         {{if .MitreURL}}<a class="mitrelink" href="{{.MitreURL}}"
            target="_blank" rel="noopener">MITRE {{.MitreID}} &#8599;</a>{{end}}
-        {{if .Remediation}}
+        {{if .RecommendedActions}}
+        <div class="actionbox">
+          <strong>Recommended next actions</strong>
+          <ol>{{range .RecommendedActions}}<li>{{.}}</li>{{end}}</ol>
+        </div>
+        {{else if .Remediation}}
         <table class="dtable" style="margin-top:12px"><tbody>
-          <tr><td class="k">Remediation</td>
+          <tr><td class="k">Recommended next action</td>
               <td class="v remed">{{.Remediation}}</td></tr>
         </tbody></table>
         {{end}}
@@ -129,9 +175,12 @@ const htmlBody = `<!DOCTYPE html>
   </details>
   {{else}}
   <details class="modgroup" open>
-    {{if eq .R.Verdict "NO_INDICATORS_DETECTED"}}
+    {{if and (eq .R.Verdict "NO_INDICATORS_DETECTED") .R.Complete}}
     <summary><span class="gname">No threat indicators detected</span></summary>
     <div class="empty">The completed scan found no evidence strong enough to indicate compromise. This is not a guarantee that the endpoint is clean.</div>
+    {{else if eq .R.Verdict "NO_INDICATORS_DETECTED"}}
+    <summary><span class="gname">No threat indicators detected</span></summary>
+    <div class="empty">The assessment found no evidence strong enough to indicate compromise, but scan coverage was incomplete. Review the visible limitations before relying on this result.</div>
     {{else}}
     <summary><span class="gname">No reportable threat evidence</span></summary>
     <div class="empty">The scan was incomplete. Absence of findings is not evidence that the endpoint is uncompromised.</div>

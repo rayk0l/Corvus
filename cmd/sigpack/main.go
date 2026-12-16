@@ -21,6 +21,7 @@ func main() {
 	publicKey := flag.String("public-key", "", "hex/base64 Ed25519 public key for verification")
 	keygenDir := flag.String("keygen-dir", "", "generate a key pair into this directory")
 	verify := flag.Bool("verify", false, "verify an existing signed pack")
+	scannerVersion := flag.String("scanner-version", "dev", "scanner version used for compatibility verification")
 	flag.Parse()
 
 	if *keygenDir != "" {
@@ -41,7 +42,7 @@ func main() {
 		// Supplying a public key opts into release-grade signature
 		// verification. Without one this command still validates every file
 		// hash, which is useful while developing an unsigned content pack.
-		info, err := contents.Verify(*dir, pub, strings.TrimSpace(*publicKey) != "")
+		info, err := contents.Verify(*dir, pub, strings.TrimSpace(*publicKey) != "", *scannerVersion)
 		must(err)
 		fmt.Printf("verified %s: %d files (signature=%t)\n",
 			info.Version, info.FilesVerified, info.SignatureValid)

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -33,6 +34,7 @@ type Manifest struct {
 type Info struct {
 	Path              string    `json:"path"`
 	Version           string    `json:"version"`
+	ManifestSHA256    string    `json:"manifest_sha256,omitempty"`
 	CreatedAt         time.Time `json:"created_at,omitempty"`
 	FilesVerified     int       `json:"files_verified"`
 	IntegrityValid    bool      `json:"integrity_valid"`
@@ -90,14 +92,19 @@ func ParsePublicKey(value string) (ed25519.PublicKey, error) {
 	return ed25519.PublicKey(b), nil
 }
 
-func Verify(dir string, publicKey ed25519.PublicKey, requireSignature bool) (Info, error) {
+func Verify(dir string, publicKey ed25519.PublicKey, requireSignature bool, scannerVersion ...string) (Info, error) {
 	root, err := filepath.Abs(dir)
 	if err != nil {
 		return Info{}, fmt.Errorf("resolve sigpack path: %w", err)
 	}
-	resolvedRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		return Info{}, fmt.Errorf("resolve sigpack directory: %w", err)
+	// EvalSymlinks walks every ancestor of root on Windows. A readable pack
+	// under a profile with restricted parent-directory enumeration can fail
+	// that walk. Check the pack itself and its content tree instead.
+	if err := requirePlainDirectory(root); err != nil {
+		return Info{}, fmt.Errorf("inspect sigpack directory: %w", err)
+	}
+	if err := requirePlainDirectory(filepath.Join(root, "tp")); err != nil {
+		return Info{}, fmt.Errorf("inspect sigpack content directory: %w", err)
 	}
 	info := Info{Path: root, SignatureRequired: requireSignature}
 	raw, err := os.ReadFile(filepath.Join(root, ManifestName))
@@ -125,7 +132,16 @@ func Verify(dir string, publicKey ed25519.PublicKey, requireSignature bool) (Inf
 		return info, errors.New("invalid sigpack manifest metadata")
 	}
 	info.Version = manifest.PackVersion
+	manifestHash := sha256.Sum256(raw)
+	info.ManifestSHA256 = hex.EncodeToString(manifestHash[:])
 	info.CreatedAt = manifest.CreatedAt
+	version := "dev"
+	if len(scannerVersion) > 0 {
+		version = scannerVersion[0]
+	}
+	if err := checkMinimumVersion(manifest.MinimumScannerVer, version, requireSignature); err != nil {
+		return info, err
+	}
 
 	paths := make([]string, 0, len(manifest.Files))
 	for rel := range manifest.Files {
@@ -150,37 +166,17 @@ func Verify(dir string, publicKey ed25519.PublicKey, requireSignature bool) (Inf
 		if len(want) != sha256.Size*2 {
 			return info, fmt.Errorf("invalid SHA-256 for %q", rel)
 		}
-		target := filepath.Join(root, clean)
-		st, err := os.Lstat(target)
-		if err != nil {
-			return info, fmt.Errorf("inspect %q: %w", rel, err)
-		}
-		if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
-			return info, fmt.Errorf("sigpack entry %q is not a regular file", rel)
-		}
-		resolvedTarget, err := filepath.EvalSymlinks(target)
-		if err != nil || !pathWithin(resolvedRoot, resolvedTarget) {
-			return info, fmt.Errorf("sigpack entry %q resolves outside the pack", rel)
-		}
-		got, err := fileSHA256(target)
-		if err != nil {
-			return info, fmt.Errorf("verify %q: %w", rel, err)
-		}
-		if got != want {
-			return info, fmt.Errorf("sigpack hash mismatch for %q", rel)
-		}
-		info.FilesVerified++
 	}
 
-	// A closed manifest is essential: otherwise an attacker could inject an
-	// extra IOC or YARA file that the scanner consumes even though every
-	// declared hash still verifies successfully.
+	// Check the closed tree before opening any declared content. This rejects
+	// linked directories as well as linked files without resolving ancestors
+	// outside the pack.
 	err = filepath.WalkDir(filepath.Join(root, "tp"), func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if entry.Type()&os.ModeSymlink != 0 {
-			return fmt.Errorf("sigpack contains symbolic link %q", path)
+		if entry.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			return fmt.Errorf("sigpack contains linked or irregular entry %q", path)
 		}
 		if entry.IsDir() {
 			return nil
@@ -200,6 +196,27 @@ func Verify(dir string, publicKey ed25519.PublicKey, requireSignature bool) (Inf
 	if err != nil {
 		return info, err
 	}
+
+	for _, rel := range paths {
+		target := filepath.Join(root, filepath.FromSlash(rel))
+		want := strings.ToLower(strings.TrimSpace(manifest.Files[rel]))
+		st, err := os.Lstat(target)
+		if err != nil {
+			return info, fmt.Errorf("inspect %q: %w", rel, err)
+		}
+		if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+			return info, fmt.Errorf("sigpack entry %q is not a regular file", rel)
+		}
+		got, err := fileSHA256(target)
+		if err != nil {
+			return info, fmt.Errorf("verify %q: %w", rel, err)
+		}
+		if got != want {
+			return info, fmt.Errorf("sigpack hash mismatch for %q", rel)
+		}
+		info.FilesVerified++
+	}
+
 	info.IntegrityValid = true
 
 	sigRaw, sigErr := os.ReadFile(filepath.Join(root, SignatureName))
@@ -220,10 +237,60 @@ func Verify(dir string, publicKey ed25519.PublicKey, requireSignature bool) (Inf
 	return info, nil
 }
 
-func pathWithin(root, target string) bool {
-	rel, err := filepath.Rel(root, target)
-	return err == nil && !filepath.IsAbs(rel) && rel != ".." &&
-		!strings.HasPrefix(rel, ".."+string(filepath.Separator))
+func checkMinimumVersion(minimum, scanner string, release bool) error {
+	minimum = strings.TrimSpace(minimum)
+	if minimum == "" {
+		if release {
+			return errors.New("signed release pack has no minimum scanner version")
+		}
+		return nil
+	}
+	if minimum == "dev" && !release {
+		return nil
+	}
+	parse := func(s string) ([3]uint64, error) {
+		var result [3]uint64
+		parts := strings.Split(strings.TrimPrefix(s, "v"), ".")
+		if len(parts) != 3 {
+			return result, fmt.Errorf("invalid scanner version %q: expected major.minor.patch", s)
+		}
+		for i, part := range parts {
+			value, err := strconv.ParseUint(part, 10, 64)
+			if err != nil {
+				return result, fmt.Errorf("invalid scanner version %q: %w", s, err)
+			}
+			result[i] = value
+		}
+		return result, nil
+	}
+	want, err := parse(minimum)
+	if err != nil {
+		return err
+	}
+	got, err := parse(scanner)
+	if err != nil {
+		return err
+	}
+	for i := range want {
+		if got[i] > want[i] {
+			return nil
+		}
+		if got[i] < want[i] {
+			return fmt.Errorf("scanner %s is older than pack minimum %s", scanner, minimum)
+		}
+	}
+	return nil
+}
+
+func requirePlainDirectory(path string) error {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if st.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !st.IsDir() {
+		return fmt.Errorf("%q is not a plain directory", path)
+	}
+	return nil
 }
 
 func fileSHA256(path string) (string, error) {

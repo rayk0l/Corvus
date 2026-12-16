@@ -9,49 +9,36 @@ import (
 type Profile string
 
 const (
-	ProfileQuick    Profile = "quick"
+	ProfileFull     Profile = "full"
 	ProfileStandard Profile = "standard"
 	ProfileDeep     Profile = "deep"
 )
 
-var quickModules = []string{
+var fullModules = []string{
 	"dns_scanner", "hosts_scanner", "network_scanner", "port_scanner",
 	"process_scanner", "persistence_scanner", "scheduled_task_scanner",
 	"security_config_scanner", "service_scanner",
-}
-
-var standardModules = append(append([]string{}, quickModules...),
 	"amcache_scanner", "attack_vector_scanner", "browser_scanner",
 	"certificate_store_scanner", "credential_scanner", "eventlog_scanner",
 	"file_scanner", "memory_scanner", "prefetch_scanner",
 	"ps_history_scanner", "usb_scanner",
-)
+}
 
-// vulnerability_scanner is deliberately absent until its version-aware
-// matching engine is replaced. Deep currently expands budgets and scan roots.
-var deepModules = append([]string{}, standardModules...)
+// vulnerability_scanner remains deferred until its version-aware matching
+// engine is replaced.
 
 func ParseProfile(v string) (Profile, error) {
 	p := Profile(strings.ToLower(strings.TrimSpace(v)))
 	switch p {
-	case ProfileQuick, ProfileStandard, ProfileDeep:
-		return p, nil
+	case ProfileFull, ProfileStandard, ProfileDeep:
+		return ProfileFull, nil
 	default:
-		return "", fmt.Errorf("unknown profile %q (want quick, standard, or deep)", v)
+		return "", fmt.Errorf("profile %q is unavailable; use full (standard and deep are compatibility aliases)", v)
 	}
 }
 
 func (p Profile) Modules() []string {
-	var src []string
-	switch p {
-	case ProfileQuick:
-		src = quickModules
-	case ProfileDeep:
-		src = deepModules
-	default:
-		src = standardModules
-	}
-	out := append([]string{}, src...)
+	out := append([]string{}, fullModules...)
 	sort.Strings(out)
 	return out
 }

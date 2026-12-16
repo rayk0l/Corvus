@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/rayk0l/corvus/internal/collectors/amcache"
@@ -37,8 +38,8 @@ import (
 	"github.com/rayk0l/corvus/internal/collectors/secconfig"
 	"github.com/rayk0l/corvus/internal/collectors/service"
 	"github.com/rayk0l/corvus/internal/collectors/usb"
-	"github.com/rayk0l/corvus/internal/collectors/vuln"
 	"github.com/rayk0l/corvus/internal/core"
+	"github.com/rayk0l/corvus/internal/profiles"
 	"github.com/rayk0l/corvus/internal/report"
 	contents "github.com/rayk0l/corvus/internal/sigpack"
 )
@@ -48,15 +49,16 @@ var (
 	buildCommit          = ""
 	sigpackPublicKey     = ""
 	requireSignedSigpack = "false"
+	yaraExecutableSHA256 = ""
 )
 
 func buildRegistry() []core.Scanner {
 	return []core.Scanner{
-		filescan.New(), dns.New(), schedtask.New(), certstore.New(), hosts.New(),
-		network.New(), ports.New(), process.New(), persistence.New(), pshistory.New(),
+		process.New(), network.New(), ports.New(), memscan.New(), dns.New(),
+		schedtask.New(), certstore.New(), hosts.New(), persistence.New(), pshistory.New(),
 		eventlog.New(), usb.New(), attackvec.New(), browser.New(), cred.New(),
-		service.New(), secconfig.New(), vuln.New(), prefetch.New(), amcache.New(),
-		memscan.New(),
+		service.New(), secconfig.New(), prefetch.New(), amcache.New(),
+		filescan.New(),
 	}
 }
 
@@ -78,15 +80,15 @@ func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
 func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("corvus", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	outDir := fs.String("o", ".", "directory to save reports")
+	outDir := fs.String("o", "", "directory to save reports (Windows default: LOCALAPPDATA\\Corvus\\reports)")
 	modules := fs.String("modules", "", "comma-separated collector override")
-	profileName := fs.String("profile", string(core.ProfileStandard), "quick, standard, or deep")
-	quickAlias := fs.Bool("quick", false, "deprecated alias for --profile quick")
+	profileName := fs.String("profile", string(core.ProfileFull), "full scan (standard and deep are aliases)")
+	quickAlias := fs.Bool("quick", false, "retired quick scan (returns an error)")
 	sigpackPath := fs.String("sigpack", "", "path to sigpack directory")
 	list := fs.Bool("list-modules", false, "list available collectors and exit")
 	verifyPack := fs.Bool("verify-sigpack", false, "verify content pack and exit")
-	timeout := fs.Duration("timeout", 0, "overall scan timeout (0 uses profile default)")
-	communityYara := fs.Bool("enable-community-yara", false, "enable community YARA rules in deep scans")
+	timeout := fs.Duration("timeout", 0, "overall scan timeout (0 uses 2h default)")
+	communityYara := fs.Bool("enable-community-yara", false, "enable locally verified community YARA rules")
 	includeSensitive := fs.Bool("include-sensitive-evidence", false, "include raw command evidence in reports")
 	if err := fs.Parse(args); err != nil {
 		return 1
@@ -100,19 +102,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if *list {
 		fmt.Fprintln(stdout, "available collectors:")
 		for _, scanner := range registry {
-			note := ""
-			if scanner.Name() == "vulnerability_scanner" {
-				note = "  (temporarily disabled)"
-			} else if scanner.Heavy() {
-				note = "  (heavy)"
-			}
-			fmt.Fprintf(stdout, "  %-24s%s\n", scanner.Name(), note)
+			fmt.Fprintf(stdout, "  %s\n", scanner.Name())
 		}
 		return 0
 	}
 
 	if *quickAlias {
-		*profileName = string(core.ProfileQuick)
+		fmt.Fprintln(stderr, "[!] quick scan is retired; run the full scan without -quick")
+		return 1
 	}
 	profile, err := core.ParseProfile(*profileName)
 	if err != nil {
@@ -146,7 +143,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	var packInfo contents.Info
 	packReady := false
 	if discoverErr == nil && boolErr == nil && keyErr == nil {
-		packInfo, err = contents.Verify(packDir, publicKey, requireSigned)
+		packInfo, err = contents.Verify(packDir, publicKey, requireSigned, version)
 		packReady = err == nil && packInfo.Ready()
 	} else {
 		switch {
@@ -175,14 +172,42 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
+	if err := fullScanPreflight(runtime.GOOS, strings.TrimSpace(*modules) != "", privilegeLevel(), requireSigned, packReady); err != nil {
+		fmt.Fprintf(stderr, "[!] %v\n", err)
+		return 2
+	}
+	if *outDir == "" {
+		*outDir, err = defaultOutputDir(runtime.GOOS, os.Getenv("LOCALAPPDATA"))
+		if err != nil {
+			fmt.Fprintf(stderr, "[!] %v\n", err)
+			return 1
+		}
+	}
+	*outDir, err = preflightOutputDir(*outDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "[!] report directory is not writable: %v\n", err)
+		return 1
+	}
+	var fixedRoots []string
+	var excludedRoots map[string]int
+	if runtime.GOOS == "windows" {
+		fixedRoots, excludedRoots = filescan.WindowsDriveRoots()
+	}
+	var fileWorkers atomic.Int32
+	fileWorkers.Store(4)
+	console := newConsole(stdout)
 
 	cfg := &core.Config{
-		OutputDir:           *outDir,
-		Modules:             moduleSet,
-		EnableCommunityYARA: *communityYara && profile == core.ProfileDeep,
-		Profile:             string(profile),
-		DeepScan:            profile == core.ProfileDeep,
-		IncludeSensitive:    *includeSensitive,
+		OutputDir:            *outDir,
+		Modules:              moduleSet,
+		EnableCommunityYARA:  *communityYara,
+		Profile:              string(profile),
+		FullDisk:             true,
+		FileRoots:            fixedRoots,
+		FileWorkers:          &fileWorkers,
+		FileProgress:         func(p core.FileProgress) { console.fileProgress(p) },
+		IncludeSensitive:     *includeSensitive,
+		YARAExecutableSHA256: yaraExecutableSHA256,
 	}
 	if packReady {
 		// Never expose an unverified directory to collectors. Native
@@ -191,25 +216,114 @@ func run(args []string, stdout, stderr io.Writer) int {
 		cfg.SigpackDir = packDir
 	}
 	if *timeout <= 0 {
-		switch profile {
-		case core.ProfileQuick:
-			*timeout = 5 * time.Minute
-		case core.ProfileDeep:
-			*timeout = 2 * time.Hour
-		default:
-			*timeout = 30 * time.Minute
-		}
+		*timeout = 2 * time.Hour
 	}
+	start := time.Now()
 	baseCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	ctx, cancel := context.WithTimeout(baseCtx, *timeout)
-	defer cancel()
+	timeoutCtx, cancelTimeout := context.WithTimeout(baseCtx, *timeout)
+	defer cancelTimeout()
+	ctx, cancelCause := context.WithCancelCause(timeoutCtx)
+	defer cancelCause(nil)
+	monitorCtx, stopMonitor := context.WithCancel(ctx)
+	monitorDone := make(chan struct{})
+	var resourceThrottleEvents atomic.Int32
+	go func() {
+		defer close(monitorDone)
+		watchResources(monitorCtx, &fileWorkers, cancelCause, func(message string) {
+			if strings.Contains(message, "file workers adjusted") {
+				resourceThrottleEvents.Add(1)
+			}
+			if strings.Contains(message, "saving partial report") {
+				console.error(message)
+			} else {
+				console.warning(message)
+			}
+		})
+	}()
+	var scope core.ScanScope
+	scope.FileRoots.Discovered = len(fixedRoots)
+	if runtime.GOOS == "windows" {
+		scope.FileRootPolicy = "fixed_drive_letters"
+		scope.FileRootExclusions = excludedRoots
+	}
+	var profileResult *core.Result
+	if runtime.GOOS == "windows" {
+		inventory, inventoryErr := profiles.Discover(ctx)
+		cfg.UserProfiles = inventory
+		scope.Profiles.Discovered = len(inventory)
+		scope.Hives.Discovered = len(inventory)
+		for _, profile := range inventory {
+			if profile.NotPresent {
+				scope.Profiles.NotPresent++
+				scope.Hives.NotPresent++
+				continue
+			}
+			scope.Profiles.Attempted++
+			scope.Hives.Attempted++
+			if !profile.Accessible {
+				scope.Profiles.Unavailable++
+			}
+			if !profile.HiveAccessible {
+				scope.Hives.Unavailable++
+			}
+		}
+		if inventoryErr != nil || scope.Profiles.Attempted == 0 || scope.Profiles.Unavailable > 0 || scope.Hives.Unavailable > 0 {
+			message := fmt.Sprintf("profile inventory incomplete: profiles=%d attempted=%d not_present=%d inaccessible=%d hives_inaccessible=%d", len(inventory), scope.Profiles.Attempted, scope.Profiles.NotPresent, scope.Profiles.Unavailable, scope.Hives.Unavailable)
+			if inventoryErr != nil {
+				message += "; " + inventoryErr.Error()
+			}
+			profileResult = &core.Result{Scanner: "profile_inventory", Required: true, Status: core.StatusPartial, Error: message}
+			if inventoryErr != nil || scope.Profiles.Attempted == 0 {
+				profileResult.Status = core.StatusFailed
+			}
+		}
+	}
 
-	start := time.Now()
 	host, _ := os.Hostname()
 	fmt.Fprintf(stdout, "\nCorvus %s (%s/%s) — %s [%s]\n\n", version, runtime.GOOS, runtime.GOARCH, host, profile)
+	console.status(fmt.Sprintf("Preflight: privilege=%s; signed pack=%t; fixed drives=%s; reports=%s", privilegeLevel(), packReady && packInfo.SignatureValid, strings.Join(fixedRoots, ","), *outDir))
 	allFindings := []core.Finding{}
 	results := make([]core.Result, 0, len(registry)+1)
+	if strings.TrimSpace(*modules) != "" {
+		results = append(results, core.Result{Scanner: "diagnostic_module_selection", Status: core.StatusPartial, Required: true, Error: "only selected collectors ran; this is a diagnostic run", AssessmentCoverageSufficient: false})
+	}
+	if runtime.GOOS == "windows" && len(fixedRoots) == 0 {
+		results = append(results, core.Result{Scanner: "fixed_drive_inventory", Status: core.StatusFailed, Required: true, Error: "no local fixed drive roots discovered"})
+	}
+	if profileResult != nil {
+		results = append(results, *profileResult)
+	}
+	selectedTotal, selectedDone := 0, 0
+	for _, scanner := range registry {
+		if moduleSet[scanner.Name()] {
+			selectedTotal++
+		}
+	}
+	baseReport := report.New(version, runtime.GOOS, host)
+	baseReport.ScanID = newScanID()
+	baseReport.BuildCommit = buildCommit
+	baseReport.GOARCH = runtime.GOARCH
+	baseReport.Profile = string(profile)
+	baseReport.Privilege = privilegeLevel()
+	baseReport.ScanTime = start.UTC()
+	baseReport.SensitiveEvidence = *includeSensitive
+	baseReport.ContentPack = packInfo
+	stamp := baseReport.ScanTime.Format("20060102T150405.000000000Z")
+	base := fmt.Sprintf("corvus_report_%s_%s", stamp, baseReport.ScanID[:8])
+	jsonPath := filepath.Join(*outDir, base+".json")
+	htmlPath := filepath.Join(*outDir, base+".html")
+	checkpoint := scanCheckpoint{
+		base: baseReport, jsonPath: jsonPath, htmlPath: htmlPath,
+		started: start, packReady: packReady, selected: moduleSet, registry: registry,
+	}
+	if err := checkpoint.save(results, allFindings, scope); err != nil {
+		stopMonitor()
+		<-monitorDone
+		fmt.Fprintf(stderr, "[!] report checkpoint failed: %v\n", err)
+		return 1
+	}
+	console.status("Report checkpoint: " + jsonPath)
 	for scannerIndex, scanner := range registry {
 		if !moduleSet[scanner.Name()] {
 			results = append(results, core.Result{Scanner: scanner.Name(), Status: core.StatusSkipped})
@@ -225,17 +339,39 @@ func run(args []string, stdout, stderr io.Writer) int {
 				fmt.Fprintf(stdout, "  [!] invalid finding skipped: %v\n", validationErr)
 				continue
 			}
+			finding.RecommendedActions = core.ActionsForFinding(finding)
 			valid = append(valid, finding)
 			allFindings = append(allFindings, finding)
-			printFindingTo(stdout, finding)
+			console.finding(finding)
 		}
 		res.Findings = valid
 		res.FindingCount = len(valid)
 		if res.Err != nil {
-			fmt.Fprintf(stdout, "  [!] %s: %v\n", strings.ToUpper(string(res.Status)), res.Err)
+			if res.Status == core.StatusFailed {
+				console.error(fmt.Sprintf("%s: %v", res.Status, res.Err))
+			} else {
+				console.warning(fmt.Sprintf("%s: %v", res.Status, res.Err))
+			}
 		}
 		fmt.Fprintf(stdout, "  [i] %d finding(s), status=%s\n\n", len(valid), res.Status)
 		results = append(results, res)
+		selectedDone++
+		message := fmt.Sprintf("Scan steps: %d/%d collectors processed (%.0f%%); %s=%s",
+			selectedDone, selectedTotal, 100*float64(selectedDone)/float64(selectedTotal), scanner.Name(), res.Status)
+		switch res.Status {
+		case core.StatusFailed:
+			console.error(message)
+		case core.StatusPartial:
+			console.warning(message)
+		default:
+			console.status(message)
+		}
+		if err := checkpoint.save(results, allFindings, scope); err != nil {
+			stopMonitor()
+			<-monitorDone
+			fmt.Fprintf(stderr, "[!] report checkpoint failed: %v\n", err)
+			return 1
+		}
 		if ctx.Err() != nil {
 			for _, pending := range registry[scannerIndex+1:] {
 				results = append(results, pendingResult(moduleSet, pending.Name(), runtime.GOOS))
@@ -243,48 +379,54 @@ func run(args []string, stdout, stderr io.Writer) int {
 			break
 		}
 	}
+	stopMonitor()
+	<-monitorDone
 
 	core.SortFindings(allFindings)
 	chains := core.Correlate(allFindings)
 	if len(chains) > 0 {
 		correlationResult := core.Result{
 			Scanner: "correlation_engine", Status: core.StatusSuccess,
-			StartedAt: time.Now().UTC(), Findings: chains, FindingCount: len(chains),
+			StartedAt: time.Now().UTC(),
 		}
 		for _, chain := range chains {
 			if validationErr := chain.Validate(); validationErr == nil {
+				chain.RecommendedActions = core.ActionsForFinding(chain)
 				allFindings = append(allFindings, chain)
-				printFindingTo(stdout, chain)
+				correlationResult.Findings = append(correlationResult.Findings, chain)
+				console.finding(chain)
 			}
 		}
+		correlationResult.FindingCount = len(correlationResult.Findings)
 		results = append(results, correlationResult)
 		core.SortFindings(allFindings)
 	}
 
 	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
-	assessment := core.Assess(results, packReady, timedOut)
-	rep := report.New(version, runtime.GOOS, host)
-	rep.ScanID = newScanID()
-	rep.BuildCommit = buildCommit
-	rep.GOARCH = runtime.GOARCH
-	rep.Profile = string(profile)
-	rep.Privilege = privilegeLevel()
-	rep.ScanTime = time.Now().UTC()
+	assessment := core.Assess(results, packReady, ctx.Err() != nil)
+	rep := baseReport
 	rep.Duration = time.Since(start).Seconds()
 	rep.Verdict = assessment.Verdict
 	rep.Coverage = assessment.Coverage
+	for _, result := range results {
+		if result.Metrics != nil && result.Metrics.FileScan != nil {
+			metrics := result.Metrics.FileScan
+			scope.FileRoots = core.ScopeCounts{Discovered: metrics.RootsConfigured,
+				Attempted: metrics.RootsAttempted, Unavailable: metrics.RootsUnavailable}
+		}
+	}
+	rep.ScanScope = scope
 	rep.Complete = assessment.Complete
+	rep.ExecutionStatus = "finished"
+	if ctx.Err() != nil {
+		rep.ExecutionStatus = "stopped"
+	}
 	rep.Cancelled = baseCtx.Err() != nil
 	rep.TimedOut = timedOut
-	rep.SensitiveEvidence = *includeSensitive
-	rep.ContentPack = packInfo
+	rep.ResourceThrottleEvents = int(resourceThrottleEvents.Load())
+	rep.StopReason = scanStopReason(ctx, baseCtx)
 	rep.Collectors = results
 	rep.Findings = allFindings
-
-	stamp := rep.ScanTime.Format("20060102T150405.000000000Z")
-	base := fmt.Sprintf("corvus_report_%s_%s", stamp, rep.ScanID[:8])
-	jsonPath := filepath.Join(*outDir, base+".json")
-	htmlPath := filepath.Join(*outDir, base+".html")
 	if err := rep.WriteJSON(jsonPath); err != nil {
 		fmt.Fprintf(stderr, "[!] JSON report failed: %v\n", err)
 		return 1
@@ -293,8 +435,31 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "[!] HTML report failed: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "Assessment: %s | Coverage: %.0f%%\n  JSON: %s\n  HTML: %s\n", rep.Verdict, rep.Coverage, jsonPath, htmlPath)
+	summary := fmt.Sprintf("Scan run %s | Scan steps: %d/%d | Assessment: %s | Collector completion: %.0f%% (source coverage, not scan progress)",
+		rep.ExecutionStatus, selectedDone, selectedTotal, rep.Verdict, rep.Coverage)
+	switch rep.Verdict {
+	case core.VerdictCompromised, core.VerdictLikelyCompromised:
+		console.error(summary)
+	case core.VerdictSuspiciousActivity, core.VerdictLimitedVisibility:
+		console.warning(summary)
+	default:
+		console.status(summary)
+	}
+	fmt.Fprintf(stdout, "  JSON: %s\n  HTML: %s\n", jsonPath, htmlPath)
 	return scanExitCode(rep.Cancelled, rep.Complete)
+}
+
+func fullScanPreflight(goos string, diagnostic bool, privilege string, requireSigned, packReady bool) error {
+	if goos != "windows" || diagnostic {
+		return nil
+	}
+	if privilege != "elevated" {
+		return errors.New("full Windows scan requires Administrator privileges; open an elevated PowerShell and run again (diagnostic -modules runs remain available)")
+	}
+	if requireSigned && !packReady {
+		return errors.New("full Windows scan requires a verified signed content pack; run -verify-sigpack after checking the adjacent sigpack directory")
+	}
+	return nil
 }
 
 func printFindingTo(w io.Writer, finding core.Finding) {
@@ -338,4 +503,30 @@ func scanExitCode(cancelled, complete bool) int {
 		return 2
 	}
 	return 0
+}
+
+func scanStopReason(ctx, baseCtx context.Context) string {
+	switch {
+	case errors.Is(context.Cause(ctx), errResourcePressure):
+		return "resource_pressure"
+	case errors.Is(context.Cause(ctx), errResourceMonitorUnavailable):
+		return "resource_monitor_unavailable"
+	case errors.Is(context.Cause(ctx), context.DeadlineExceeded):
+		return "timeout"
+	case baseCtx.Err() != nil:
+		return "user_cancel"
+	default:
+		return ""
+	}
+}
+
+func defaultOutputDir(goos, localAppData string) (string, error) {
+	if goos != "windows" {
+		return ".", nil
+	}
+	base := strings.TrimSpace(localAppData)
+	if base == "" || !filepath.IsAbs(base) {
+		return "", errors.New("LOCALAPPDATA is unavailable or invalid; pass -o with a private report directory")
+	}
+	return filepath.Join(base, "Corvus", "reports"), nil
 }

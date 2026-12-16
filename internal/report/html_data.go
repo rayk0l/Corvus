@@ -40,19 +40,30 @@ type mitreStat struct {
 	Count int
 }
 
+type collectorView struct {
+	core.Result
+	MetricRows []detailRow
+}
+
 type htmlData struct {
-	R            *Report
-	Confirmed    int
-	Behavior     int
-	Trace        int
-	Supporting   int
-	Groups       []moduleGroup
-	Mitres       []mitreStat
-	VerdictClass string
-	VerdictLabel string
-	Generated    string
-	IconURI      string
-	FontCSS      template.CSS // pre-built, safe to emit verbatim in <style>
+	R                *Report
+	TopEvidence      []core.Finding
+	VisibilityLimits []string
+	NextActions      []string
+	Confirmed        int
+	Behavior         int
+	Trace            int
+	Supporting       int
+	Collectors       []collectorView
+	Groups           []moduleGroup
+	Mitres           []mitreStat
+	VerdictClass     string
+	VerdictLabel     string
+	StopReasonLabel  string
+	RootExclusions   string
+	Generated        string
+	IconURI          string
+	FontCSS          template.CSS // pre-built, safe to emit verbatim in <style>
 }
 
 func verdictStyle(verdict core.Verdict) (class, label string) {
@@ -65,8 +76,10 @@ func verdictStyle(verdict core.Verdict) (class, label string) {
 		return "crit", "Likely compromised"
 	case core.VerdictCompromised:
 		return "crit", "Compromised"
+	case core.VerdictLimitedVisibility, core.VerdictInconclusive:
+		return "warn", "Görünürlük sınırlı"
 	default:
-		return "good", "Inconclusive"
+		return "warn", "Görünürlük sınırlı"
 	}
 }
 
@@ -77,12 +90,73 @@ func buildData(r *Report) *htmlData {
 		IconURI:   iconDataURI,
 		FontCSS:   template.CSS(displayFontCSS()),
 	}
+	switch r.StopReason {
+	case "resource_pressure":
+		d.StopReasonLabel = "sustained resource pressure"
+	case "resource_monitor_unavailable":
+		d.StopReasonLabel = "resource monitor unavailable"
+	case "timeout":
+		d.StopReasonLabel = "scan timeout"
+	case "user_cancel":
+		d.StopReasonLabel = "operator cancellation"
+	default:
+		d.StopReasonLabel = r.StopReason
+	}
+	if len(r.ScanScope.FileRootExclusions) > 0 {
+		var keys []string
+		for key := range r.ScanScope.FileRootExclusions {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		var parts []string
+		for _, key := range keys {
+			parts = append(parts, fmt.Sprintf("%d %s", r.ScanScope.FileRootExclusions[key], key))
+		}
+		d.RootExclusions = strings.Join(parts, ", ")
+	}
 	groupMap := map[string]*moduleGroup{}
 	mitreMap := map[string]int{}
 	findings := append([]core.Finding(nil), r.Findings...)
 	core.SortFindings(findings)
+	if !r.ContentPack.Ready() {
+		d.VisibilityLimits = append(d.VisibilityLimits, "Signed content pack unavailable or unverified; IOC and YARA assessment may be incomplete.")
+	}
+	if d.StopReasonLabel != "" {
+		d.VisibilityLimits = append(d.VisibilityLimits, "Scan stopped early: "+d.StopReasonLabel)
+	}
+	if r.ScanScope.Profiles.Unavailable > 0 || r.ScanScope.Hives.Unavailable > 0 || r.ScanScope.FileRoots.Unavailable > 0 {
+		d.VisibilityLimits = append(d.VisibilityLimits, fmt.Sprintf("Unavailable resources: %d profiles, %d user hives, %d file roots.",
+			r.ScanScope.Profiles.Unavailable, r.ScanScope.Hives.Unavailable, r.ScanScope.FileRoots.Unavailable))
+	}
+	for _, result := range r.Collectors {
+		if result.Required && result.Status != core.StatusSuccess && len(d.VisibilityLimits) < 4 {
+			d.VisibilityLimits = append(d.VisibilityLimits, fmt.Sprintf("%s: %s", result.Scanner, result.Status))
+		}
+		view := collectorView{Result: result}
+		if result.Metrics != nil && result.Metrics.FileScan != nil {
+			view.MetricRows = fileScanMetricRows(result.Metrics.FileScan)
+		}
+		d.Collectors = append(d.Collectors, view)
+	}
 
 	for _, f := range findings {
+		if core.Assess([]core.Result{{Findings: []core.Finding{f}}}, true, false).Verdict != core.VerdictNoIndicators && len(d.TopEvidence) < 3 {
+			d.TopEvidence = append(d.TopEvidence, f)
+		}
+		if len(d.NextActions) < 3 {
+			for _, action := range core.ActionsForFinding(f) {
+				if len(d.NextActions) >= 3 {
+					break
+				}
+				duplicate := false
+				for _, existing := range d.NextActions {
+					duplicate = duplicate || action == existing
+				}
+				if !duplicate {
+					d.NextActions = append(d.NextActions, action)
+				}
+			}
+		}
 		bump := func(g *moduleGroup) {
 			switch f.Risk {
 			case core.RiskCritical:
@@ -123,6 +197,9 @@ func buildData(r *Report) *htmlData {
 			g.Supporting++
 		}
 
+		if len(f.RecommendedActions) == 0 {
+			f.RecommendedActions = core.ActionsForFinding(f)
+		}
 		view := findingView{Finding: f}
 		view.DetailRows = append(view.DetailRows, detailRow{Key: "detected_at", Val: f.DetectedAt.UTC().Format(time.RFC3339Nano)})
 		if f.ProcessID != nil {
@@ -201,7 +278,81 @@ func buildData(r *Report) *htmlData {
 	sort.Slice(d.Mitres, func(i, j int) bool { return d.Mitres[i].Count > d.Mitres[j].Count })
 
 	d.VerdictClass, d.VerdictLabel = verdictStyle(r.Verdict)
+	if r.Verdict == core.VerdictLimitedVisibility || r.Verdict == core.VerdictInconclusive {
+		action := "Review incomplete collector results and verify unavailable sources before relying on the absence of indicators."
+		if r.StopReason == "resource_pressure" {
+			action = "Record resource pressure, allow the endpoint to stabilize, and repeat the full scan while preserving this partial report."
+		}
+		if r.StopReason == "timeout" {
+			action = "Review the unfinished phase and measured scope, then repeat the full scan with an appropriate timeout."
+		}
+		d.NextActions = append([]string{action}, d.NextActions...)
+		if len(d.NextActions) > 3 {
+			d.NextActions = d.NextActions[:3]
+		}
+	}
+	if len(d.NextActions) == 0 {
+		d.NextActions = []string{"Review collector limitations and verify any relevant endpoint activity before closing the assessment."}
+	}
 	return d
+}
+
+func fileScanMetricRows(m *core.FileScanMetrics) []detailRow {
+	yara := fmt.Sprintf("YARA unavailable: %s", m.YARAFailureReason)
+	if m.YARAEnabled {
+		yara = fmt.Sprintf("YARA enabled: %d compiled rules from %d source files; %d load failures; engine %s via %s; SHA-256 %s",
+			m.YARARulesLoaded, m.YARASourceFilesLoaded, m.YARALoadFailures,
+			m.YARAExecutableVersion, m.YARAExecutableSource, m.YARAExecutableSHA256)
+	}
+	exitCodes := make([]string, 0, len(m.YARAExitCodes))
+	for code := range m.YARAExitCodes {
+		exitCodes = append(exitCodes, code)
+	}
+	sort.Strings(exitCodes)
+	exitSummary := make([]string, 0, len(exitCodes))
+	for _, code := range exitCodes {
+		exitSummary = append(exitSummary, fmt.Sprintf("exit %s=%d", code, m.YARAExitCodes[code]))
+	}
+	rows := []detailRow{
+		{Key: "YARA", Val: yara},
+		{Key: "YARA processes", Val: fmt.Sprintf("%d invocations; %s", m.YARAProcessInvocations, strings.Join(exitSummary, "; "))},
+		{Key: "Scope", Val: fmt.Sprintf("%d roots; max depth %d; full disk=%t", m.RootsConfigured, m.MaxDepth, m.FullDisk)},
+		{Key: "Discovery", Val: fmt.Sprintf("%d discovered; %d considered; completed=%t", m.FilesDiscovered, m.FilesConsidered, m.DiscoveryCompleted)},
+		{Key: "Analysis", Val: fmt.Sprintf("%d attempted; %d opened; completed=%t", m.FilesAnalysisAttempted, m.FilesOpened, m.AnalysisCompleted)},
+		{Key: "Stages", Val: fmt.Sprintf("%d hashed; %d signature-scanned; %d PE analysis attempts; %d YARA-scanned",
+			m.FilesHashed, m.FilesStringScanned, m.PEFilesAnalysisAttempted, m.FilesYARAScanned)},
+		{Key: "Bytes", Val: fmt.Sprintf("%d hashed; %d signature-scanned; %d YARA-scanned", m.BytesHashed, m.BytesStringScanned, m.BytesYARAScanned)},
+		{Key: "Exclusions", Val: fmt.Sprintf("%d whole files skipped; %d directory roots excluded; %d native magic probes", m.FilesSkipped, m.DirectoriesExcluded, m.NativeMagicProbes)},
+		{Key: "Timing", Val: fmt.Sprintf("content %.3fs; discovery %.3fs; analysis %.3fs; hash cumulative %.3fs; signature cumulative %.3fs; PE cumulative %.3fs; YARA cumulative %.3fs",
+			m.ContentLoadSeconds, m.DiscoverySeconds, m.AnalysisSeconds, m.HashCumulativeSeconds,
+			m.SignatureCumulativeSeconds, m.PECumulativeSeconds, m.YARACumulativeSeconds)},
+	}
+	if m.YARAStderr != "" {
+		rows = append(rows, detailRow{Key: "YARA stderr", Val: m.YARAStderr})
+	}
+	for _, entry := range sortedReasonRows("file processing", m.FileSkipReasons) {
+		rows = append(rows, entry)
+	}
+	for _, entry := range sortedReasonRows("directory skip", m.DirectorySkipReasons) {
+		rows = append(rows, entry)
+	}
+	for _, entry := range sortedReasonRows("directory read error", m.DirectoryReadErrors) {
+		rows = append(rows, entry)
+	}
+	return rows
+}
+
+func sortedReasonRows(prefix string, reasons map[string]int) []detailRow {
+	keys := make([]string, 0, len(reasons))
+	for key := range reasons {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	rows := make([]detailRow, 0, len(keys))
+	for _, key := range keys {
+		rows = append(rows, detailRow{Key: prefix + ": " + key, Val: fmt.Sprintf("%d", reasons[key])})
+	}
+	return rows
 }
 
 func mitreURL(id string) string {

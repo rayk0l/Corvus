@@ -445,7 +445,7 @@ func validateCollectorModel(rep report.Report) error {
 	if assessment.Complete != rep.Complete {
 		return fmt.Errorf("complete=%t does not match collector model %t", rep.Complete, assessment.Complete)
 	}
-	if assessment.Verdict != rep.Verdict {
+	if assessment.Verdict != rep.Verdict && !(assessment.Verdict == core.VerdictLimitedVisibility && rep.Verdict == core.VerdictInconclusive) {
 		return fmt.Errorf("verdict=%s does not match finding assessment %s", rep.Verdict, assessment.Verdict)
 	}
 	return nil
@@ -628,7 +628,7 @@ func sortedKeys[T any](values map[string]*T) []string {
 
 func validVerdict(verdict core.Verdict) bool {
 	switch verdict {
-	case core.VerdictNoIndicators, core.VerdictSuspiciousActivity, core.VerdictLikelyCompromised, core.VerdictCompromised, core.VerdictInconclusive:
+	case core.VerdictNoIndicators, core.VerdictSuspiciousActivity, core.VerdictLikelyCompromised, core.VerdictCompromised, core.VerdictLimitedVisibility, core.VerdictInconclusive:
 		return true
 	default:
 		return false

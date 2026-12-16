@@ -2,6 +2,7 @@ package report
 
 import (
 	"encoding/base64"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -76,6 +77,34 @@ func TestWriteHTMLSmoke(t *testing.T) {
 	}
 }
 
+func TestAssessmentSummaryKeepsNarrativeOutOfCollectorStatusGrid(t *testing.T) {
+	r := sampleReport()
+	r.Collectors = []core.Result{{Scanner: "file_scanner", Required: true, Status: core.StatusPartial}}
+	p := filepath.Join(t.TempDir(), "summary.html")
+	if err := r.WriteHTML(p); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(raw)
+	start := strings.Index(html, `<section class="summarysection"`)
+	end := strings.Index(html, `</section>`)
+	if start < 0 || end < start {
+		t.Fatal("assessment summary section missing")
+	}
+	summary := html[start:end]
+	if strings.Contains(summary, `class="statusitem"`) || strings.Contains(summary, `class="statusgrid"`) {
+		t.Fatal("narrative summary reused the narrow collector status grid")
+	}
+	if strings.Count(summary, `<article class="summarycard`) != 3 ||
+		!strings.Contains(summary, "file_scanner: partial") ||
+		!strings.Contains(summary, "Malicious file: x.exe") {
+		t.Fatal("assessment narrative was not rendered in the three summary cards")
+	}
+}
+
 func TestHTMLIncludesNarrowFindingSummaryLayout(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "narrow.html")
 	if err := sampleReport().WriteHTML(p); err != nil {
@@ -134,6 +163,12 @@ func TestDisplayFontEmbedded(t *testing.T) {
 	}
 }
 
+func TestCoverageRingHasDefaultArcColor(t *testing.T) {
+	if !strings.Contains(cssBlock, ".ring .arc{fill:none;stroke:var(--ok)") {
+		t.Fatal("coverage ring arc has no default stroke color")
+	}
+}
+
 func TestVerdictStyle(t *testing.T) {
 	cases := map[core.Verdict]struct {
 		class string
@@ -143,7 +178,8 @@ func TestVerdictStyle(t *testing.T) {
 		core.VerdictSuspiciousActivity: {class: "warn", label: "Suspicious activity"},
 		core.VerdictLikelyCompromised:  {class: "crit", label: "Likely compromised"},
 		core.VerdictCompromised:        {class: "crit", label: "Compromised"},
-		core.VerdictInconclusive:       {class: "good", label: "Inconclusive"},
+		core.VerdictInconclusive:       {class: "warn", label: "Görünürlük sınırlı"},
+		core.VerdictLimitedVisibility:  {class: "warn", label: "Görünürlük sınırlı"},
 	}
 	for verdict, want := range cases {
 		if class, label := verdictStyle(verdict); class != want.class || label != want.label {
@@ -229,12 +265,147 @@ func TestWriteJSONRoundTrip(t *testing.T) {
 	}
 	data, _ := os.ReadFile(p)
 	s := string(data)
-	if !strings.Contains(s, `"schema_version": "3.1"`) {
-		t.Error("report v3.1 schema marker missing")
+	if !strings.Contains(s, `"schema_version": "3.4"`) {
+		t.Error("report v3.4 schema marker missing")
 	}
 	if !strings.Contains(s, `"findings": [`) || strings.Contains(s, `"findings": null`) {
 		t.Error("JSON layout regression")
 	}
+}
+
+func TestLimitedVisibilityReportShowsStopAndActions(t *testing.T) {
+	r := sampleReport()
+	r.Verdict = core.VerdictLimitedVisibility
+	r.Complete = false
+	r.StopReason = "resource_pressure"
+	r.ResourceThrottleEvents = 2
+	r.ScanScope.FileRootPolicy = "fixed_drive_letters"
+	r.ScanScope.FileRootExclusions = map[string]int{"network": 1, "removable": 2}
+	r.Findings[0].RecommendedActions = []string{"Verify this specific observation."}
+	p := filepath.Join(t.TempDir(), "r.html")
+	if err := r.WriteHTML(p); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(raw)
+	for _, want := range []string{"Görünürlük sınırlı", "sustained resource pressure", "Resource throttling: 2 adjustment(s)", "fixed local drive letters", "1 network, 2 removable", "Verify this specific observation.", "actionbox"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("HTML missing %q", want)
+		}
+	}
+}
+
+func TestWriteJSONPreservesAssessmentCoverageSufficiency(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "r.json")
+	r := sampleReport()
+	r.Collectors = []core.Result{{
+		Scanner: "process_scanner", Status: core.StatusPartial, Required: true,
+		AssessmentCoverageSufficient: true,
+	}}
+	if err := r.WriteJSON(p); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"assessment_coverage_sufficient": true`) {
+		t.Fatalf("assessment sufficiency missing from report: %s", data)
+	}
+}
+
+func TestWriteJSONPreservesFileScanMetrics(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "metrics.json")
+	r := sampleReport()
+	r.Collectors = []core.Result{{
+		Scanner: "file_scanner", Status: core.StatusSuccess, Required: true,
+		Metrics: &core.CollectorMetrics{FileScan: &core.FileScanMetrics{
+			DiscoveryCompleted:     true,
+			AnalysisCompleted:      true,
+			FilesDiscovered:        12,
+			FilesConsidered:        4,
+			FilesHashed:            4,
+			YARABuildAvailable:     true,
+			YARAEnabled:            true,
+			YARAExecutableSource:   "adjacent",
+			YARAExecutableVersion:  "4.5.8",
+			YARAExecutableSHA256:   strings.Repeat("a", 64),
+			YARARulesLoaded:        7,
+			YARAProcessInvocations: 4,
+			YARAExitCodes:          map[string]int{"0": 3, "7": 1},
+			YARAStderr:             "sidecar failure",
+			FileSkipReasons:        map[string]int{"unsupported_type": 8},
+			DirectorySkipReasons:   map[string]int{},
+		}},
+	}}
+	if err := r.WriteJSON(p); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, marker := range []string{
+		`"files_discovered": 12`, `"files_considered": 4`, `"files_hashed": 4`,
+		`"yara_enabled": true`, `"yara_executable_source": "adjacent"`, `"yara_executable_version": "4.5.8"`,
+		`"yara_rules_loaded": 7`, `"yara_process_invocations": 4`, `"7": 1`, `"yara_stderr": "sidecar failure"`, `"unsupported_type": 8`,
+	} {
+		if !strings.Contains(string(raw), marker) {
+			t.Errorf("metrics JSON missing %s: %s", marker, raw)
+		}
+	}
+}
+
+func TestFileScanMetricRowsExposeYARASidecarExecution(t *testing.T) {
+	rows := fileScanMetricRows(&core.FileScanMetrics{
+		YARAEnabled: true, YARARulesLoaded: 68, YARASourceFilesLoaded: 5,
+		YARAExecutableSource: "adjacent", YARAExecutableVersion: "4.5.8",
+		YARAExecutableSHA256: strings.Repeat("a", 64), YARAProcessInvocations: 12,
+		YARAExitCodes: map[string]int{"0": 11, "7": 1}, YARAStderr: "isolated failure",
+	})
+	var rendered strings.Builder
+	for _, row := range rows {
+		fmt.Fprintf(&rendered, "%s=%s\n", row.Key, row.Val)
+	}
+	text := rendered.String()
+	for _, marker := range []string{"4.5.8", "adjacent", "12 invocations", "exit 0=11", "exit 7=1", "isolated failure"} {
+		if !strings.Contains(text, marker) {
+			t.Errorf("YARA metric rows missing %q: %s", marker, text)
+		}
+	}
+}
+
+func TestFileScanMetricRowsDistinguishWholeFileSkipsFromStageFailures(t *testing.T) {
+	rows := fileScanMetricRows(&core.FileScanMetrics{
+		FilesSkipped:      3,
+		FileSkipReasons:   map[string]int{"hash_read_error": 2},
+		YARAExitCodes:     map[string]int{},
+		AnalysisCompleted: true,
+	})
+	var rendered strings.Builder
+	for _, row := range rows {
+		fmt.Fprintf(&rendered, "%s=%s\n", row.Key, row.Val)
+	}
+	text := rendered.String()
+	if !strings.Contains(text, "3 whole files skipped") || !strings.Contains(text, "file processing: hash_read_error") {
+		t.Fatalf("file processing metrics remain ambiguous: %s", text)
+	}
+}
+
+func TestFileScanMetricRowsShowDirectoryAccessFailures(t *testing.T) {
+	rows := fileScanMetricRows(&core.FileScanMetrics{
+		DirectorySkipReasons: map[string]int{"read_error": 2, "disappeared": 1},
+		DirectoryReadErrors:  map[string]int{"permission_denied": 2},
+	})
+	for _, row := range rows {
+		if row.Key == "directory read error: permission_denied" && row.Val == "2" {
+			return
+		}
+	}
+	t.Fatal("HTML collector metrics omitted permission-denied directory count")
 }
 
 func TestBuildDataIncludesCanonicalIdentityDetails(t *testing.T) {
@@ -291,6 +462,59 @@ func TestIncompleteEmptyReportDoesNotClaimClean(t *testing.T) {
 	html := string(raw)
 	if strings.Contains(html, "system looks clean") || !strings.Contains(html, "scan was incomplete") {
 		t.Fatal("incomplete report presented as clean")
+	}
+}
+
+func TestIncompleteNoIndicatorsSeparatesAssessmentFromScanCoverage(t *testing.T) {
+	r := New("test", "windows", "TESTBOX")
+	r.Verdict = core.VerdictNoIndicators
+	r.Complete = false
+	r.ExecutionStatus = "finished"
+	r.Coverage = 97.5
+	r.Collectors = []core.Result{{
+		Scanner: "file_scanner", Status: core.StatusPartial, Required: true,
+		AssessmentCoverageSufficient: true,
+		Metrics: &core.CollectorMetrics{FileScan: &core.FileScanMetrics{
+			FilesDiscovered: 100, FilesConsidered: 20, FilesHashed: 20,
+			YARABuildAvailable: true, YARAEnabled: true, YARARulesLoaded: 9,
+			FileSkipReasons: map[string]int{"unsupported_type": 80}, DirectorySkipReasons: map[string]int{},
+		}},
+	}}
+	p := filepath.Join(t.TempDir(), "incomplete-no-indicators.html")
+	if err := r.WriteHTML(p); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(raw)
+	for _, marker := range []string{"Assessment", "No indicators", "Scan run finished; visibility gaps remain", "Collector completion", "not live scan progress", "97.5%", "YARA enabled", "9 compiled rules", "100", "20"} {
+		if !strings.Contains(html, marker) {
+			t.Errorf("HTML missing %q", marker)
+		}
+	}
+	if strings.Contains(html, "completed scan found") {
+		t.Fatal("incomplete no-indicators report claimed a completed scan")
+	}
+}
+
+func TestStoppedExecutionIsNotPresentedAsFinished(t *testing.T) {
+	r := New("test", "windows", "TESTBOX")
+	r.ExecutionStatus = "stopped"
+	r.StopReason = "timeout"
+	r.Coverage = 64
+	p := filepath.Join(t.TempDir(), "stopped.html")
+	if err := r.WriteHTML(p); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	if !strings.Contains(text, "Scan stopped early (scan timeout)") || strings.Contains(text, "Scan run finished") {
+		t.Fatal("stopped execution status is misleading")
 	}
 }
 

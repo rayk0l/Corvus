@@ -2,25 +2,68 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
+	"sync/atomic"
 	"time"
 )
 
 // Config is the minimal runtime configuration passed to every scanner.
 // It grows as phases land (sigpack paths, profiles, exclusions...).
 type Config struct {
-	OutputDir           string
-	Modules             map[string]bool // nil = all enabled
-	SkipHeavy           bool            // --quick profile
-	LowImpact           bool            // --low: gentle pacing, idle priority
-	SigpackDir          string          // path to sigpack/ (IOC + YARA + FP lists)
-	MaxFileMB           int
-	EnableCommunityYARA bool // --enable-community-yara: load tp/yara/community/
-	Profile             string
-	DeepScan            bool
-	IncludeSensitive    bool
+	OutputDir            string
+	Modules              map[string]bool // nil = all enabled
+	SkipHeavy            bool            // internal diagnostic pacing only; not a CLI scan mode
+	LowImpact            bool            // --low: gentle pacing, idle priority
+	SigpackDir           string          // path to sigpack/ (IOC + YARA + FP lists)
+	YARAExecutableSHA256 string          // build-pinned native sidecar identity
+	MaxFileMB            int
+	EnableCommunityYARA  bool // --enable-community-yara: load tp/yara/community/
+	Profile              string
+	FullDisk             bool
+	DeepScan             bool // legacy; removed once the file scanner moves to FullDisk
+	IncludeSensitive     bool
+	UserProfiles         []UserProfile // Windows inventory; nil outside Windows or direct collector tests
+	FileRoots            []string      // preflight-verified local fixed drive roots on Windows
+	FileWorkers          *atomic.Int32 // current file worker ceiling, adjusted by resource guard
+	FileProgress         func(FileProgress)
+}
+
+// FileProgress reports measured work in a phase. Percentages are meaningful
+// only after discovery fixes the analysis total.
+type FileProgress struct {
+	Phase      string
+	Completed  int
+	Total      int
+	Discovered int
+}
+
+type UserProfile struct {
+	SID            string
+	Path           string
+	NotPresent     bool // ProfileList entry has no local directory or loaded hive.
+	Accessible     bool
+	HivePath       string
+	HiveLoaded     bool
+	HiveAccessible bool
+}
+
+type ScopeCounts struct {
+	Discovered  int `json:"discovered"`
+	Attempted   int `json:"attempted"`
+	Unavailable int `json:"unavailable"`
+	NotPresent  int `json:"not_present,omitempty"`
+}
+
+// ScanScope counts resources, independently of collector completion.
+type ScanScope struct {
+	Profiles           ScopeCounts    `json:"profiles"`
+	Hives              ScopeCounts    `json:"hives"`
+	FileRoots          ScopeCounts    `json:"file_roots"`
+	FileRootPolicy     string         `json:"file_root_policy,omitempty"`
+	FileRootExclusions map[string]int `json:"file_root_exclusions,omitempty"`
 }
 
 // IsModuleEnabled reports whether a named module should run.
@@ -50,19 +93,58 @@ type Scanner interface {
 	Scan(ctx context.Context, cfg *Config) ([]Finding, error)
 }
 
+type MetricsScanner interface {
+	Scanner
+	ScanWithMetrics(ctx context.Context, cfg *Config) ([]Finding, *CollectorMetrics, error)
+}
+
 // Result wraps one scanner's outcome for reporting and timing.
 type Result struct {
-	Scanner       string        `json:"scanner"`
-	Status        ScannerStatus `json:"status"`
-	Required      bool          `json:"required"`
-	StartedAt     time.Time     `json:"started_at"`
-	Duration      float64       `json:"duration_seconds"`
-	ItemsExamined int           `json:"items_examined,omitempty"`
-	Warnings      []string      `json:"warnings,omitempty"`
-	Error         string        `json:"error,omitempty"`
-	FindingCount  int           `json:"finding_count"`
-	Findings      []Finding     `json:"-"`
-	Err           error         `json:"-"`
+	Scanner                      string            `json:"scanner"`
+	Status                       ScannerStatus     `json:"status"`
+	Required                     bool              `json:"required"`
+	StartedAt                    time.Time         `json:"started_at"`
+	Duration                     float64           `json:"duration_seconds"`
+	ItemsExamined                int               `json:"items_examined,omitempty"`
+	Warnings                     []string          `json:"warnings,omitempty"`
+	Error                        string            `json:"error,omitempty"`
+	AssessmentCoverageSufficient bool              `json:"-"`
+	Metrics                      *CollectorMetrics `json:"metrics,omitempty"`
+	FindingCount                 int               `json:"finding_count"`
+	Findings                     []Finding         `json:"-"`
+	Err                          error             `json:"-"`
+}
+
+type resultJSON Result
+
+func (r Result) MarshalJSON() ([]byte, error) {
+	var assessmentCoverageSufficient *bool
+	if r.Status == StatusPartial {
+		value := r.AssessmentCoverageSufficient
+		assessmentCoverageSufficient = &value
+	}
+	return json.Marshal(struct {
+		resultJSON
+		AssessmentCoverageSufficient *bool `json:"assessment_coverage_sufficient,omitempty"`
+	}{
+		resultJSON:                   resultJSON(r),
+		AssessmentCoverageSufficient: assessmentCoverageSufficient,
+	})
+}
+
+func (r *Result) UnmarshalJSON(data []byte) error {
+	decoded := struct {
+		resultJSON
+		AssessmentCoverageSufficient *bool `json:"assessment_coverage_sufficient"`
+	}{}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*r = Result(decoded.resultJSON)
+	if decoded.AssessmentCoverageSufficient != nil {
+		r.AssessmentCoverageSufficient = *decoded.AssessmentCoverageSufficient
+	}
+	return nil
 }
 
 // ScannerStatus distinguishes a clean collector from one that could not run.
@@ -82,6 +164,28 @@ var (
 	ErrDisabled        = errors.New("collector disabled")
 	ErrPartialCoverage = errors.New("collector completed with partial coverage")
 )
+
+type partialCoverageError struct {
+	message                      string
+	assessmentCoverageSufficient bool
+}
+
+func (e partialCoverageError) Error() string { return e.message }
+func (e partialCoverageError) Unwrap() error { return ErrPartialCoverage }
+
+func (e partialCoverageError) AssessmentCoverageSufficient() bool {
+	return e.assessmentCoverageSufficient
+}
+
+// NewPartialCoverageError records a measured partial result. Callers must set
+// assessmentCoverageSufficient only when the remaining gap is known not to
+// materially limit threat assessment; false is the fail-safe default.
+func NewPartialCoverageError(assessmentCoverageSufficient bool, format string, args ...any) error {
+	return partialCoverageError{
+		message:                      fmt.Sprintf("%s: %s", ErrPartialCoverage, fmt.Sprintf(format, args...)),
+		assessmentCoverageSufficient: assessmentCoverageSufficient,
+	}
+}
 
 // Run executes a single scanner with panic recovery, mirroring the
 // legacy orchestrator's "log and continue" behaviour.
@@ -105,17 +209,39 @@ func Run(ctx context.Context, s Scanner, cfg *Config) (res Result) {
 			res.Status = StatusFailed
 		}
 	}()
-	findings, err := s.Scan(ctx, cfg)
+	var findings []Finding
+	var err error
+	if measured, ok := s.(MetricsScanner); ok {
+		findings, res.Metrics, err = measured.ScanWithMetrics(ctx, cfg)
+		if res.Metrics != nil && res.Metrics.FileScan != nil {
+			res.ItemsExamined = res.Metrics.FileScan.FilesAnalysisAttempted
+		}
+	} else {
+		findings, err = s.Scan(ctx, cfg)
+	}
+	if contextErr := ctx.Err(); contextErr != nil {
+		if err == nil {
+			err = contextErr
+		} else if !errors.Is(err, contextErr) {
+			err = errors.Join(err, contextErr)
+		}
+	}
 	res.Findings = findings
 	res.FindingCount = len(findings)
 	res.Err = err
 	if err != nil {
 		res.Error = err.Error()
 		switch {
-		case errors.Is(err, ErrUnsupported), errors.Is(err, ErrDisabled):
+		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			res.Status = StatusFailed
+		case errors.Is(err, ErrUnsupported):
 			res.Status = StatusUnsupported
 		case errors.Is(err, ErrPartialCoverage):
 			res.Status = StatusPartial
+			var measured interface{ AssessmentCoverageSufficient() bool }
+			if errors.As(err, &measured) {
+				res.AssessmentCoverageSufficient = measured.AssessmentCoverageSufficient()
+			}
 		case len(findings) > 0:
 			res.Status = StatusPartial
 		default:

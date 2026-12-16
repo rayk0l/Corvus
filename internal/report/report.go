@@ -15,27 +15,31 @@ import (
 
 // Report is the top-level scan document written next to corvus.exe.
 type Report struct {
-	SchemaVersion     string         `json:"schema_version"`
-	ScanID            string         `json:"scan_id"`
-	Scanner           string         `json:"scanner"`
-	Version           string         `json:"version"`
-	BuildCommit       string         `json:"build_commit,omitempty"`
-	GOOS              string         `json:"goos"`
-	GOARCH            string         `json:"goarch"`
-	Hostname          string         `json:"hostname"`
-	Profile           string         `json:"profile"`
-	Privilege         string         `json:"privilege"`
-	ScanTime          time.Time      `json:"scan_time"`
-	Duration          float64        `json:"duration_seconds"`
-	Verdict           core.Verdict   `json:"verdict"`
-	Coverage          float64        `json:"coverage_percent"`
-	Complete          bool           `json:"complete"`
-	Cancelled         bool           `json:"cancelled,omitempty"`
-	TimedOut          bool           `json:"timed_out,omitempty"`
-	SensitiveEvidence bool           `json:"sensitive_evidence_included"`
-	ContentPack       sigpack.Info   `json:"content_pack"`
-	Collectors        []core.Result  `json:"collectors"`
-	Findings          []core.Finding `json:"findings"`
+	SchemaVersion          string         `json:"schema_version"`
+	ScanID                 string         `json:"scan_id"`
+	Scanner                string         `json:"scanner"`
+	Version                string         `json:"version"`
+	BuildCommit            string         `json:"build_commit,omitempty"`
+	GOOS                   string         `json:"goos"`
+	GOARCH                 string         `json:"goarch"`
+	Hostname               string         `json:"hostname"`
+	Profile                string         `json:"profile"`
+	Privilege              string         `json:"privilege"`
+	ScanTime               time.Time      `json:"scan_time"`
+	Duration               float64        `json:"duration_seconds"`
+	Verdict                core.Verdict   `json:"verdict"`
+	Coverage               float64        `json:"coverage_percent"`
+	ScanScope              core.ScanScope `json:"scan_scope"`
+	Complete               bool           `json:"complete"`
+	ExecutionStatus        string         `json:"execution_status,omitempty"` // finished, stopped, or unfinished checkpoint; independent of assessment coverage
+	Cancelled              bool           `json:"cancelled,omitempty"`
+	TimedOut               bool           `json:"timed_out,omitempty"`
+	StopReason             string         `json:"stop_reason,omitempty"`
+	ResourceThrottleEvents int            `json:"resource_throttle_events,omitempty"`
+	SensitiveEvidence      bool           `json:"sensitive_evidence_included"`
+	ContentPack            sigpack.Info   `json:"content_pack"`
+	Collectors             []core.Result  `json:"collectors"`
+	Findings               []core.Finding `json:"findings"`
 
 	// Deprecated in v2; retained outside JSON so local helper programs still compile.
 	RiskScore int `json:"-"`
@@ -44,13 +48,13 @@ type Report struct {
 // New returns an empty report with sane defaults.
 func New(version, goos, hostname string) *Report {
 	return &Report{
-		SchemaVersion: "3.1",
+		SchemaVersion: "3.4",
 		Scanner:       "corvus",
 		Version:       version,
 		GOOS:          goos,
 		Hostname:      hostname,
 		ScanTime:      time.Now().UTC(),
-		Verdict:       core.VerdictInconclusive,
+		Verdict:       core.VerdictLimitedVisibility,
 		Collectors:    []core.Result{},
 		Findings:      []core.Finding{},
 	}

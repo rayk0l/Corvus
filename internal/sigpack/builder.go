@@ -8,14 +8,23 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
 
 func BuildManifest(dir, version, minimumScannerVersion string) (Manifest, []byte, error) {
+	createdAt := time.Now().UTC()
+	if epoch := os.Getenv("SOURCE_DATE_EPOCH"); epoch != "" {
+		seconds, err := strconv.ParseInt(epoch, 10, 64)
+		if err != nil || seconds < 0 {
+			return Manifest{}, nil, fmt.Errorf("invalid SOURCE_DATE_EPOCH %q", epoch)
+		}
+		createdAt = time.Unix(seconds, 0).UTC()
+	}
 	manifest := Manifest{
 		SchemaVersion: 1, PackVersion: strings.TrimSpace(version),
-		CreatedAt: time.Now().UTC(), MinimumScannerVer: minimumScannerVersion,
+		CreatedAt: createdAt, MinimumScannerVer: minimumScannerVersion,
 		Files: map[string]string{},
 	}
 	if manifest.PackVersion == "" {

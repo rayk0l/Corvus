@@ -82,6 +82,7 @@ type Finding struct {
 	Details                    map[string]any `json:"details,omitempty"`
 	MitreID                    string         `json:"mitre_id,omitempty"`
 	Remediation                string         `json:"remediation,omitempty"`
+	RecommendedActions         []string       `json:"recommended_actions,omitempty"`
 	DetectedAt                 time.Time      `json:"detected_at"`
 	ObservedAt                 *time.Time     `json:"observed_at,omitempty"`
 	RawObservationID           string         `json:"raw_observation_id,omitempty"`

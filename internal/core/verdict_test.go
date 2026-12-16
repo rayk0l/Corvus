@@ -4,7 +4,43 @@ import "testing"
 
 func TestAssessNeverCallsIncompleteScanClean(t *testing.T) {
 	got := Assess([]Result{{Scanner: "a", Required: true, Status: StatusFailed}}, true, false)
-	if got.Verdict != VerdictInconclusive || got.Complete || got.Coverage != 0 {
+	if got.Verdict != VerdictLimitedVisibility || got.Complete || got.Coverage != 0 {
+		t.Fatalf("unexpected assessment: %+v", got)
+	}
+}
+
+func TestAssessTreatsTimeoutAndUnavailableContentAsLimiting(t *testing.T) {
+	results := []Result{{Scanner: "required", Required: true, Status: StatusSuccess}}
+	for _, tc := range []struct {
+		name         string
+		contentReady bool
+		timedOut     bool
+	}{
+		{name: "unavailable content", contentReady: false},
+		{name: "timeout", contentReady: true, timedOut: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assessment := Assess(results, tc.contentReady, tc.timedOut)
+			if assessment.Verdict != VerdictLimitedVisibility || assessment.Complete {
+				t.Fatalf("assessment=%+v", assessment)
+			}
+		})
+	}
+}
+
+func TestAssessAllowsNoIndicatorsForAssessmentSufficientPartial(t *testing.T) {
+	got := Assess([]Result{{
+		Scanner: "process_scanner", Required: true, Status: StatusPartial,
+		AssessmentCoverageSufficient: true,
+	}}, true, false)
+	if got.Verdict != VerdictNoIndicators || got.Complete || got.Coverage != 50 {
+		t.Fatalf("unexpected assessment: %+v", got)
+	}
+}
+
+func TestAssessTreatsUnclassifiedPartialAsLimiting(t *testing.T) {
+	got := Assess([]Result{{Scanner: "a", Required: true, Status: StatusPartial}}, true, false)
+	if got.Verdict != VerdictLimitedVisibility || got.Complete || got.Coverage != 50 {
 		t.Fatalf("unexpected assessment: %+v", got)
 	}
 }
@@ -38,6 +74,24 @@ func TestAssessPostureDoesNotBecomeThreatVerdict(t *testing.T) {
 	got := Assess([]Result{{Scanner: "security_config_scanner", Required: true, Status: StatusSuccess, Findings: []Finding{posture}}}, true, false)
 	if got.Verdict != VerdictNoIndicators {
 		t.Fatalf("posture finding changed threat assessment: %+v", got)
+	}
+}
+
+func TestPrivacySafeSyntheticCleanHostCorpusDoesNotEscalate(t *testing.T) {
+	classes := []EvidenceClass{EvidenceAnomaly, EvidenceExposure, EvidencePosture, EvidenceContext}
+	findings := make([]Finding, 0, len(classes))
+	for _, class := range classes {
+		finding := NewFinding("synthetic", RiskCritical, "Privacy-safe supporting observation", "No host identifiers or secret values.")
+		finding.EvidenceClass = class
+		finding.Confidence = 100
+		findings = append(findings, finding)
+	}
+	assessment := Assess([]Result{
+		{Scanner: "supporting", Required: true, Status: StatusSuccess, Findings: findings},
+		{Scanner: "process_scanner", Required: true, Status: StatusPartial, AssessmentCoverageSufficient: true},
+	}, true, false)
+	if assessment.Verdict != VerdictNoIndicators || assessment.Complete {
+		t.Fatalf("synthetic clean-host corpus escalated: %+v", assessment)
 	}
 }
 
@@ -156,7 +210,7 @@ func TestModuleSupportedMatchesCollectorPlatforms(t *testing.T) {
 }
 
 func TestProfilesExcludeVulnerabilityScanner(t *testing.T) {
-	for _, profile := range []Profile{ProfileQuick, ProfileStandard, ProfileDeep} {
+	for _, profile := range []Profile{ProfileFull, ProfileStandard, ProfileDeep} {
 		if profile.ModuleSet()["vulnerability_scanner"] {
 			t.Fatalf("%s unexpectedly enables vulnerability scanner", profile)
 		}
