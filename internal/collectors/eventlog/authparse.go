@@ -186,18 +186,24 @@ func BuildAuthFindings(s *AuthSummary) []core.Finding {
 	findings := make([]core.Finding, 0)
 
 	for _, st := range s.SuccessAfterFailures() {
-		f := core.NewFinding(moduleName, core.RiskHigh,
+		risk := core.RiskMedium
+		confidence := 65
+		if st.Count >= bruteForceHighAt {
+			risk = core.RiskHigh
+			confidence = 75
+		}
+		f := core.NewFinding(moduleName, risk,
 			"Successful login after failed attempts from same IP",
-			fmt.Sprintf("%s had %d failure(s) then authenticated as %q — possible successful brute-force.",
+			fmt.Sprintf("%s had %d failure(s) then authenticated as %q; this sequence does not by itself establish account compromise.",
 				st.IP, st.Count, st.Accept))
-		f.EvidenceClass = core.EvidenceMaliciousBehavior
-		f.Confidence = 80
+		f.EvidenceClass = core.EvidenceForensicTrace
+		f.Confidence = confidence
 		f.MitreID = "T1110"
 		f.Details = map[string]any{
 			"ip": st.IP, "failures": st.Count, "accepted_user": st.Accept,
 			"attempted_users": limitUsers(s.users[st.IP]),
 		}
-		f.Remediation = "Verify legitimacy of the account and source; rotate credentials if unsure."
+		f.Remediation = "Preserve the authentication records and verify the account, source, timing, and expected user activity before response action."
 		findings = append(findings, f)
 	}
 
@@ -215,7 +221,7 @@ func BuildAuthFindings(s *AuthSummary) []core.Finding {
 		f.Details = map[string]any{
 			"ip": st.IP, "failures": st.Count, "attempted_users": st.Users,
 		}
-		f.Remediation = "Block/firewall the source if unrecognized."
+		f.Remediation = "Verify the source and targeted accounts, preserve authentication evidence, and review existing access controls before response action."
 		findings = append(findings, f)
 	}
 

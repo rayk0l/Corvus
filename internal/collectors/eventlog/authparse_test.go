@@ -99,10 +99,18 @@ func TestSummarizeAndFindings(t *testing.T) {
 		}
 	}
 
-	assertClassByTitlePrefix(t, fs, "Successful login after failed attempts", core.EvidenceMaliciousBehavior)
+	assertClassByTitlePrefix(t, fs, "Successful login after failed attempts", core.EvidenceForensicTrace)
 	assertClassByTitlePrefix(t, fs, "Brute-force pattern", core.EvidenceForensicTrace)
 	assertClassByTitlePrefix(t, fs, "sudo policy violations", core.EvidenceForensicTrace)
 	assertClassByTitlePrefix(t, fs, "Privileged sessions opened", core.EvidenceContext)
+	for _, finding := range fs {
+		if strings.HasPrefix(finding.Title, "Brute-force pattern") {
+			remediation := strings.ToLower(finding.Remediation)
+			if strings.Contains(remediation, "block") || strings.Contains(remediation, "firewall") {
+				t.Fatalf("forensic trace remediation is destructive: %s", finding.Remediation)
+			}
+		}
+	}
 
 }
 
