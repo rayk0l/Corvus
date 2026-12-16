@@ -10,9 +10,8 @@ rule APT_Emotet {
         severity = "critical"
         reference = "https://malpedia.caad.fkie.fraunhofer.de/details/win.emotet"
     strings:
-        $s1 = "Emotet" ascii wide nocase
+        $s1 = "Emotet" ascii wide nocase fullword
         $pdb1 = "\\emotet\\" ascii nocase
-        $pdb2 = "\\loader\\" ascii nocase
         $api1 = "CreateServiceW" ascii
         $api2 = "InternetOpenW" ascii
         $api3 = "HttpSendRequestW" ascii
@@ -20,8 +19,8 @@ rule APT_Emotet {
         $enc2 = { 0F B6 ?? 30 ?? 4? }
     condition:
         uint16(0) == 0x5A4D and
-        ($s1 or any of ($pdb*)) and
-        (2 of ($api*) or any of ($enc*))
+        ($s1 or $pdb1) and
+        (2 of ($api*) or all of ($enc*))
 }
 
 rule APT_TrickBot {
@@ -48,16 +47,16 @@ rule APT_Qakbot {
         description = "Detects Qakbot/QBot banking trojan"
         severity = "critical"
     strings:
-        $s1 = "qakbot" ascii wide nocase
-        $s2 = "qbot" ascii wide nocase
-        $s3 = "pinkslipbot" ascii wide nocase
+        $s1 = "qakbot" ascii wide nocase fullword
+        $s2 = "qbot" ascii wide nocase fullword
+        $s3 = "pinkslipbot" ascii wide nocase fullword
         $str1 = "spx=" ascii
         $str2 = "stager_1" ascii
         $str3 = "%s\\system32\\%s" ascii
         $pdb = "\\QBot\\" ascii nocase
     condition:
-        (uint16(0) == 0x5A4D and 2 of them) or
-        any of ($s*) or $pdb
+        uint16(0) == 0x5A4D and
+        ((any of ($s1, $s2, $s3) or $pdb) and 2 of ($str*))
 }
 
 rule APT_AgentTesla {
@@ -65,16 +64,17 @@ rule APT_AgentTesla {
         description = "Detects Agent Tesla keylogger/stealer"
         severity = "critical"
     strings:
-        $s1 = "Agent Tesla" ascii wide nocase
-        $s2 = "AgentTesla" ascii wide nocase
+        $s1 = "Agent Tesla" ascii wide nocase fullword
+        $s2 = "AgentTesla" ascii wide nocase fullword
         $type1 = "KeyboardHook" ascii wide
         $type2 = "ScreenCapture" ascii wide
         $type3 = "PasswordRecovery" ascii wide
         $smtp1 = "SmtpClient" ascii wide
         $smtp2 = "NetworkCredential" ascii wide
     condition:
-        any of ($s*) or
-        (uint16(0) == 0x5A4D and all of ($type*) and any of ($smtp*))
+        uint16(0) == 0x5A4D and
+        ((any of ($s*) and 2 of ($type*) and any of ($smtp*)) or
+         (all of ($type*) and all of ($smtp*)))
 }
 
 rule APT_Formbook {
@@ -82,16 +82,17 @@ rule APT_Formbook {
         description = "Detects Formbook/XLoader malware"
         severity = "critical"
     strings:
-        $s1 = "Formbook" ascii wide nocase
-        $s2 = "XLoader" ascii wide nocase
+        $s1 = "Formbook" ascii wide nocase fullword
+        $s2 = "XLoader" ascii wide nocase fullword
         $dec1 = { 80 34 ?? ?? 46 3B F1 72 }
         $anti1 = "SbieDll.dll" ascii
         $anti2 = "dbghelp.dll" ascii
         $api1 = "NtCreateUserProcess" ascii
         $api2 = "NtQueryInformationProcess" ascii
     condition:
-        any of ($s*) or
-        ($dec1 and any of ($anti*) and any of ($api*))
+        uint16(0) == 0x5A4D and
+        ((any of ($s*) and any of ($anti*) and any of ($api*)) or
+         ($dec1 and any of ($anti*) and any of ($api*)))
 }
 
 rule APT_SolarWinds_SUNBURST {
@@ -134,7 +135,7 @@ rule APT_PrintNightmare_Exploit {
         $api1 = "AddPrinterDriverExW" ascii
         $path1 = "\\spool\\drivers\\" ascii wide nocase
     condition:
-        any of ($s*) or ($api1 and $path1)
+        $api1 and $path1 and any of ($s*)
 }
 
 rule APT_ProxyShell_Webshell {
@@ -150,5 +151,5 @@ rule APT_ProxyShell_Webshell {
         $shell1 = "China Chopper" ascii wide nocase
         $shell2 = "Godzilla" ascii wide nocase
     condition:
-        any of ($s*) or any of ($shell*) or $path1
+        $path1 and any of ($shell*) and any of ($s*)
 }

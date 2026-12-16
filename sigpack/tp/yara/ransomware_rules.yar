@@ -9,20 +9,19 @@ rule Ransomware_LockBit {
         description = "Detects LockBit ransomware"
         severity = "critical"
     strings:
-        $s1 = "LockBit" ascii wide nocase
-        $s2 = "lockbit" ascii wide nocase
+        $s1 = "LockBit" ascii wide nocase fullword
         $note1 = "Restore-My-Files.txt" ascii wide nocase
         $note2 = "LockBit-note.hta" ascii wide nocase
         $ext1 = ".lockbit" ascii wide
         $ext2 = ".abcd" ascii wide
-        $mutex = "Global\\{" ascii
     condition:
-        2 of them
+        ($s1 and (any of ($note*) or any of ($ext*))) or
+        (any of ($note*) and any of ($ext*))
 }
 
 rule Ransomware_BlackCat_ALPHV {
     meta:
-        description = "Detects BlackCat/ALPHV ransomware"
+        description = "Matches multi-marker BlackCat/ALPHV static artifacts"
         severity = "critical"
     strings:
         $s1 = "BlackCat" ascii wide nocase
@@ -33,9 +32,9 @@ rule Ransomware_BlackCat_ALPHV {
         $config1 = "\"credentials\":" ascii
         $config2 = "\"kill_services\":" ascii
     condition:
-        any of ($s*) or
-        ($note1 and $note2) or
-        ($rust1 and any of ($config*))
+        (uint16(0) == 0x5A4D and
+            (($s1 and $s2) or ($rust1 and all of ($config*)))) or
+        ($note1 and $note2)
 }
 
 rule Ransomware_Conti {
@@ -43,7 +42,7 @@ rule Ransomware_Conti {
         description = "Detects Conti ransomware"
         severity = "critical"
     strings:
-        $s1 = "CONTI" ascii wide
+        $s1 = "CONTI" ascii wide fullword
         $s2 = "contirecovery" ascii wide nocase
         $note1 = "readme.txt" ascii wide nocase
         $note2 = "CONTI_README" ascii wide
@@ -59,17 +58,17 @@ rule Ransomware_REvil_Sodinokibi {
         description = "Detects REvil/Sodinokibi ransomware"
         severity = "critical"
     strings:
-        $s1 = "REvil" ascii wide nocase
-        $s2 = "Sodinokibi" ascii wide nocase
-        $s3 = "sodin" ascii wide nocase
+        $s1 = "REvil" ascii wide nocase fullword
+        $s2 = "Sodinokibi" ascii wide nocase fullword
+        $s3 = "sodin" ascii wide nocase fullword
         $note = "-readme.txt" ascii wide nocase
         $cfg1 = "\"pk\":" ascii
         $cfg2 = "\"pid\":" ascii
         $cfg3 = "\"sub\":" ascii
         $cfg4 = "\"nbody\":" ascii
     condition:
-        any of ($s*) or $note or
-        3 of ($cfg*)
+        (any of ($s*) and ($note or 2 of ($cfg*))) or
+        ($note and 3 of ($cfg*))
 }
 
 rule Ransomware_Ryuk {
@@ -134,7 +133,7 @@ rule Ransomware_BlackBasta {
 
 rule Ransomware_WannaCry {
     meta:
-        description = "Detects WannaCry ransomware"
+        description = "Matches multi-marker WannaCry static artifacts"
         severity = "critical"
     strings:
         $s1 = "WannaCry" ascii wide nocase
@@ -145,7 +144,9 @@ rule Ransomware_WannaCry {
         $killswitch = "iuqerfsodp9ifjaposdfjhgosurijfaewrwergwea" ascii
         $bitcoin = "115p7UMMngoj1pMvkpHijcRdfJNXj6LrLn" ascii
     condition:
-        any of them
+        (uint16(0) == 0x5A4D and
+            2 of ($s1, $s2, $s3, $killswitch, $bitcoin)) or
+        ($note and $ext)
 }
 
 rule Ransomware_Phobos {
@@ -153,14 +154,12 @@ rule Ransomware_Phobos {
         description = "Detects Phobos ransomware"
         severity = "critical"
     strings:
-        $s1 = "Phobos" ascii wide nocase
+        $s1 = "Phobos" ascii wide nocase fullword
         $note1 = "info.hta" ascii wide nocase
         $note2 = "info.txt" ascii wide nocase
-        $id_pattern = ".[" ascii
-        $email_pat = "].@" ascii
         $str1 = "All your files have been encrypted due to a security problem" ascii wide
     condition:
-        ($s1 and any of ($note*)) or $str1 or ($id_pattern and $email_pat)
+        ($s1 and any of ($note*)) or $str1
 }
 
 rule Ransomware_STOP_Djvu {

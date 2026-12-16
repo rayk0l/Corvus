@@ -8,7 +8,7 @@ rule Stealer_Vidar {
         description = "Detects Vidar info stealer"
         severity = "critical"
     strings:
-        $s1 = "Vidar" ascii wide nocase
+        $s1 = "Vidar" ascii wide nocase fullword
         $cfg1 = "ip-api.com" ascii wide
         $cfg2 = "hwid=" ascii
         $cfg3 = "os=" ascii
@@ -17,7 +17,9 @@ rule Stealer_Vidar {
         $path2 = "\\autofill.txt" ascii wide
         $path3 = "\\cc.txt" ascii wide
     condition:
-        $s1 or (2 of ($cfg*) and 2 of ($path*))
+        uint16(0) == 0x5A4D and
+        (($s1 and any of ($cfg*, $path*)) or
+         (2 of ($cfg*) and 2 of ($path*)))
 }
 
 rule Stealer_Lumma {
@@ -27,13 +29,14 @@ rule Stealer_Lumma {
     strings:
         $s1 = "LummaC2" ascii wide nocase
         $s2 = "Lumma Stealer" ascii wide nocase
-        $s3 = "lumma" ascii wide nocase
+        $s3 = "lumma" ascii wide nocase fullword
         $api1 = "/api/control" ascii
         $api2 = "/api/gate" ascii
         $str1 = "wallet.dat" ascii wide
         $str2 = "exodus" ascii wide nocase
     condition:
-        any of ($s*) or (all of ($api*))
+        uint16(0) == 0x5A4D and
+        ((any of ($s1, $s2, $s3) and any of ($api*, $str*)) or all of ($api*))
 }
 
 rule Stealer_Predator {
@@ -41,14 +44,17 @@ rule Stealer_Predator {
         description = "Detects Predator the Thief stealer"
         severity = "critical"
     strings:
-        $s1 = "Predator" ascii wide nocase
+        $s1 = "Predator" ascii wide nocase fullword
         $s2 = "PredatorTheThief" ascii wide nocase
         $api1 = "/api/gate.get" ascii
         $str1 = "Wallets" ascii
         $str2 = "Steam" ascii
         $str3 = "Discord Tokens" ascii wide
     condition:
-        any of ($s*) or $api1 or ($str3 and any of ($str1, $str2))
+        uint16(0) == 0x5A4D and
+        (($s2 and any of ($api1, $str3)) or
+         ($s1 and $api1 and $str3) or
+         ($str3 and all of ($str1, $str2)))
 }
 
 rule Stealer_Raccoon_v2 {
@@ -57,14 +63,14 @@ rule Stealer_Raccoon_v2 {
         severity = "critical"
     strings:
         $s1 = "RecordBreaker" ascii wide nocase
-        $s2 = "Raccoon" ascii wide nocase
+        $s2 = "Raccoon" ascii wide nocase fullword
         $cfg1 = "machineId=" ascii
         $cfg2 = "configId=" ascii
         $str1 = "ews_" ascii
         $str2 = "ldr_" ascii
     condition:
-        (any of ($s*) and any of ($cfg*, $str*)) or
-        all of ($str*)
+        uint16(0) == 0x5A4D and
+        any of ($s1, $s2) and any of ($cfg*, $str*)
 }
 
 rule Loader_BazarLoader {
@@ -74,13 +80,16 @@ rule Loader_BazarLoader {
     strings:
         $s1 = "BazarLoader" ascii wide nocase
         $s2 = "BazarBackdoor" ascii wide nocase
-        $s3 = "bazar" ascii wide nocase
+        $s3 = "bazar" ascii wide nocase fullword
         $dns1 = ".bazar" ascii
         $emercoin = "OpenNIC" ascii
         $str1 = "group_tag" ascii
         $str2 = "bot_id" ascii
     condition:
-        any of ($s*) or ($dns1 and $emercoin) or all of ($str*)
+        uint16(0) == 0x5A4D and
+        (((any of ($s1, $s2)) and any of ($str*)) or
+         ($s3 and all of ($str*)) or
+         ($dns1 and $emercoin and any of ($str*)))
 }
 
 rule Loader_IcedID {
@@ -88,15 +97,16 @@ rule Loader_IcedID {
         description = "Detects IcedID/BokBot banking trojan"
         severity = "critical"
     strings:
-        $s1 = "IcedID" ascii wide nocase
-        $s2 = "BokBot" ascii wide nocase
+        $s1 = "IcedID" ascii wide nocase fullword
+        $s2 = "BokBot" ascii wide nocase fullword
         $dll1 = "license.dat" ascii wide
         $cfg1 = "CampaignID" ascii wide
         $str1 = "update_" ascii
         $str2 = "/news/" ascii
     condition:
-        any of ($s*) or
-        ($dll1 and any of ($cfg*, $str*))
+        uint16(0) == 0x5A4D and
+        ((any of ($s1, $s2) and any of ($dll1, $cfg1, $str1, $str2)) or
+         ($dll1 and $cfg1 and any of ($str*)))
 }
 
 rule Loader_SmokeLoader {
@@ -165,14 +175,16 @@ rule Dropper_Bumblebee {
         description = "Detects Bumblebee malware loader"
         severity = "critical"
     strings:
-        $s1 = "Bumblebee" ascii wide nocase
-        $s2 = "bumblebee" ascii wide nocase
+        $s1 = "Bumblebee" ascii wide nocase fullword
         $dll1 = "RapportGP.dll" ascii wide
         $str1 = "group_tag" ascii
         $str2 = "client_id" ascii
         $wmi = "Win32_ComputerSystemProduct" ascii wide
     condition:
-        any of ($s*) or ($dll1 and any of ($str*)) or ($wmi and any of ($str*))
+        uint16(0) == 0x5A4D and
+        (($s1 and any of ($dll1, $str1, $str2, $wmi)) or
+         ($dll1 and any of ($str*)) or
+         ($wmi and all of ($str*)))
 }
 
 rule HackTool_Rubeus {
@@ -203,7 +215,7 @@ rule HackTool_SharpHound {
         $str3 = "LdapFilter" ascii wide
         $output = "_BloodHound.zip" ascii wide
     condition:
-        (any of ($s*) and any of ($str*)) or $output
+        (any of ($s1, $s2) and any of ($str*)) or $output
 }
 
 rule HackTool_Covenant {

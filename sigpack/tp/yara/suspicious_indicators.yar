@@ -21,6 +21,7 @@ rule Suspicious_VBA_Macro {
         $dl2 = "XMLHTTP" ascii wide
         $dl3 = "WinHttp" ascii wide nocase
     condition:
+        (uint32(0) == 0xE011CFD0 or uint32(0) == 0x04034B50) and
         any of ($vba*) and
         (any of ($exec*) or any of ($dl*))
 }
@@ -62,8 +63,8 @@ rule Suspicious_JS_Dropper {
         $obf2 = "String.fromCharCode" ascii nocase
         $obf3 = "charCodeAt" ascii nocase
     condition:
-        (any of ($obj*) and any of ($exec*)) or
-        (any of ($dl*) and any of ($obf*))
+        any of ($obj*) and any of ($exec*) and
+        (any of ($dl*) or any of ($obf*))
 }
 
 rule Suspicious_PowerShell_Download_Execute {
@@ -138,15 +139,13 @@ rule Suspicious_DLL_Sideloading_Names {
         $n3 = "dbghelp.dll" ascii wide nocase
         $proxy1 = "DllGetClassObject" ascii
         $proxy2 = "DllRegisterServer" ascii
-        $fw1 = "GetFileVersionInfoW" ascii
-        $fw2 = "VerQueryValueW" ascii
         $mal1 = "VirtualAlloc" ascii
         $mal2 = "CreateThread" ascii
         $mal3 = "LoadLibraryA" ascii
     condition:
         uint16(0) == 0x5A4D and
         any of ($n*) and
-        (any of ($proxy*) or any of ($fw*)) and
+        any of ($proxy*) and
         all of ($mal*)
 }
 
