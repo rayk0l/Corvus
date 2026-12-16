@@ -54,7 +54,7 @@ Only these classes can independently affect the compromise assessment:
 - `LIKELY_COMPROMISED`: strong confirmed-indicator or malicious-behavior evidence satisfies a likely-compromise threshold.
 - `SUSPICIOUS_ACTIVITY`: threat-bearing evidence satisfies a suspicious-activity threshold without reaching a stronger state.
 - `NO_INDICATORS_DETECTED`: the assessment is complete and no threat-bearing finding satisfies an assessment threshold. This does not guarantee that the endpoint is clean or safe.
-- `INCONCLUSIVE`: no threat-bearing finding satisfies an assessment threshold, but the assessment is incomplete because content is unavailable, the scan timed out, or a required collector was partial or failed.
+- `LIMITED_VISIBILITY` (displayed as “Görünürlük sınırlı”): no threat-bearing finding satisfies an assessment threshold, but visibility is insufficient because content is unavailable, the scan stopped early, or a required collector was partial or failed. Historical `INCONCLUSIVE` reports remain readable.
 
 Incomplete coverage does not downgrade a stronger assessment when threat-bearing evidence satisfies one of the thresholds below.
 

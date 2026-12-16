@@ -27,6 +27,9 @@ These are scope/sequencing decisions, not a ban on future growth.
 Windows is **first-to-maturity** because the current codebase and evidence surface let us validate the product thesis there fastest.
 
 Linux and macOS remain strategic first-class targets. Their quality target is responder-value parity using native evidence—not identical collector names.
+Their planned product form is an on-demand, offline responder scanner. Existing
+collector code is experimental until platform-specific coverage and validation
+support a release claim.
 
 ## Offline strategy
 

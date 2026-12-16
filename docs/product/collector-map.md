@@ -11,7 +11,7 @@ This document classifies existing collectors by their role in the first-response
 | `process_scanner` | Core threat evidence | `MALICIOUS_BEHAVIOR` | Keep/deepen; command-line evidence is central |
 | `persistence_scanner` | Core threat evidence | `MALICIOUS_BEHAVIOR` | Keep/deepen |
 | `scheduled_task_scanner` | Core threat evidence | `MALICIOUS_BEHAVIOR` | Keep/deepen on Windows |
-| `eventlog_scanner` | Core threat evidence | `MALICIOUS_BEHAVIOR` | Keep/deepen; future Sigma-compatible direction |
+| `eventlog_scanner` | Core threat evidence | `MALICIOUS_BEHAVIOR` | Keep/deepen; 4104 and 4688 syntax/context remain supporting until stronger evidence exists; future Sigma-compatible direction |
 | `service_scanner` | Core threat evidence | `MALICIOUS_BEHAVIOR` | Keep, but validate benign service patterns |
 | `memory_scanner` | Core threat evidence | `MALICIOUS_BEHAVIOR` | Keep, high-value but difficult; require strong FP validation |
 | `dns_scanner` | Core threat evidence | `MALICIOUS_BEHAVIOR` | Keep; distinguish IOC from weak DGA/tunnel heuristics |
