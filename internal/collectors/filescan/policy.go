@@ -11,6 +11,8 @@ package filescan
 // returns before any policy runs.
 
 import (
+	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/rayk0l/corvus/internal/core"
@@ -46,7 +48,10 @@ func signedSecurityTool(path string) string {
 // low-confidence note about a known security tool.
 func softenFindingForVendor(f *core.Finding, cn string) {
 	f.Risk = core.RiskMedium
+	f.EvidenceClass = core.EvidenceContext
 	f.Confidence = 35
+	f.Title = "Trusted security-tool generic pattern match"
+	f.Description = "A trusted, recognized security-tool binary matched generic detection vocabulary. This is retained as context and does not establish malicious use."
 	if f.Details == nil {
 		f.Details = make(map[string]any)
 	}
@@ -66,4 +71,24 @@ func applySignedVendorDowngrade(f *core.Finding, path string) {
 	if cn := signedSecurityTool(path); cn != "" {
 		softenFindingForVendor(f, cn)
 	}
+}
+
+// Generic YARA vocabulary in a trusted signed file is useful context, but
+// without a high-specificity rule it does not justify a high-risk alarm.
+// Exact hash indicators and high-specificity YARA findings never enter here.
+func softenTrustedGenericYARA(f *core.Finding, signature wintrust.Result) {
+	if f == nil || f.EvidenceClass != core.EvidenceAnomaly || !signature.Signed || !signature.Trusted || signature.Revoked ||
+		f.Details["detection"] != "YARA" {
+		return
+	}
+	rule, _ := f.Details["yara_rule"].(string)
+	path, _ := f.Details["path"].(string)
+	f.Risk = core.RiskInfo
+	f.EvidenceClass = core.EvidenceContext
+	f.Confidence = 25
+	f.Title = fmt.Sprintf("Trusted signed file matched generic YARA rule: %s — %s", rule, filepath.Base(path))
+	f.Description = fmt.Sprintf("The file's trusted signature was verified and its bytes matched generic YARA rule '%s'. This does not establish malicious activity.", rule)
+	f.Details["policy"] = "trusted-signed-generic-yara"
+	f.Details["signature_trusted"] = true
+	f.Remediation = "Verify the file publisher, rule match, and independent activity before drawing a security conclusion."
 }

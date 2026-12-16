@@ -23,7 +23,6 @@ type Config struct {
 	EnableCommunityYARA  bool // --enable-community-yara: load tp/yara/community/
 	Profile              string
 	FullDisk             bool
-	DeepScan             bool // legacy; removed once the file scanner moves to FullDisk
 	IncludeSensitive     bool
 	UserProfiles         []UserProfile // Windows inventory; nil outside Windows or direct collector tests
 	FileRoots            []string      // preflight-verified local fixed drive roots on Windows

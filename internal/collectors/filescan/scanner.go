@@ -7,9 +7,12 @@
 package filescan
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"debug/buildinfo"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -17,19 +20,26 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/rayk0l/corvus/internal/collectorutil"
 	"github.com/rayk0l/corvus/internal/core"
+	"github.com/rayk0l/corvus/internal/powershellsyntax"
 	"github.com/rayk0l/corvus/internal/wintrust"
 )
 
 const moduleName = "file_scanner"
+const corvusModulePath = "github.com/rayk0l/corvus/cmd/corvus"
 
 const (
 	maxHashSize    = 50 * 1024 * 1024 // 50 MB
 	maxSigScanSize = 10 * 1024 * 1024 // 10 MB
 	maxDepth       = 6
 )
+
+var errFileChanged = errors.New("file changed during bounded read")
+var errFileOverLimit = errors.New("file exceeded read limit")
 
 var targetExtensions = map[string]bool{
 	".exe": true, ".dll": true, ".scr": true, ".cpl": true, ".msi": true,
@@ -52,7 +62,7 @@ func New() *Scanner { return &Scanner{} }
 
 func (s *Scanner) Name() string { return moduleName }
 
-func (s *Scanner) Heavy() bool { return true } // skipped by --quick
+func (s *Scanner) Heavy() bool { return true }
 
 func (st *scanState) addFinding(f core.Finding) {
 	st.mu.Lock()
@@ -76,19 +86,12 @@ func (st *scanState) tryClaimTitle(title string) bool {
 	return true
 }
 
-// defaultScanDirs returns high-risk directories per platform
-// (legacy "Phase 1"; full-disk mode arrives with a --full flag later).
-func defaultScanDirs(deep bool) []string {
-	if deep {
+// defaultScanDirs returns either fixed Windows drive-letter roots for a full
+// scan or platform-specific high-risk directories for direct collector runs.
+func defaultScanDirs(fullDisk bool) []string {
+	if fullDisk {
 		if runtime.GOOS == "windows" {
-			var drives []string
-			for letter := 'C'; letter <= 'Z'; letter++ {
-				root := fmt.Sprintf("%c:\\", letter)
-				if st, err := os.Stat(root); err == nil && st.IsDir() {
-					drives = append(drives, root)
-				}
-			}
-			return drives
+			return LocalFixedRoots()
 		}
 		return []string{"/"}
 	}
@@ -119,8 +122,31 @@ func defaultScanDirs(deep bool) []string {
 	return dirs
 }
 
+func scanDirs(cfg *core.Config) []string {
+	if cfg != nil && cfg.FullDisk && len(cfg.FileRoots) > 0 {
+		return append([]string{}, cfg.FileRoots...)
+	}
+	if cfg == nil || cfg.FullDisk || runtime.GOOS != "windows" || len(cfg.UserProfiles) == 0 {
+		return defaultScanDirs(cfg != nil && cfg.FullDisk)
+	}
+	var dirs []string
+	for _, profile := range cfg.UserProfiles {
+		if !profile.Accessible || profile.Path == "" {
+			continue
+		}
+		for _, sub := range []string{
+			"Downloads", "Desktop", "Documents", `AppData\Local\Temp`, `AppData\Roaming`,
+		} {
+			dirs = append(dirs, filepath.Join(profile.Path, sub))
+		}
+	}
+	dirs = append(dirs, `C:\ProgramData`)
+	return dirs
+}
+
 type scanState struct {
 	mu           sync.Mutex
+	ctx          context.Context
 	findings     []core.Finding
 	badHashes    map[string]bool
 	engine       *signatureEngine
@@ -129,102 +155,340 @@ type scanState struct {
 	hashPaths    map[string][]string
 	hashFindings map[string][]int
 	seenTitles   map[string]bool // PE heuristic title dedup
+	modulePath   func(string) string
+	metrics      *core.FileScanMetrics
+	progress     func(core.FileProgress)
 	filesScanned int
 }
 
-// selfPath is the running executable; never scanned.
-var selfPath string
+func (st *scanState) updateMetrics(update func(*core.FileScanMetrics)) {
+	if st.metrics == nil {
+		return
+	}
+	st.mu.Lock()
+	update(st.metrics)
+	st.mu.Unlock()
+}
 
-func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, error) {
-	// Self-scan guard: our own binary embeds the very detection strings
-	// we search for — it would flag itself (classic AV self-detection).
-	if self, err := os.Executable(); err == nil {
-		if abs, err := filepath.Abs(self); err == nil {
-			selfPath = abs
+func (st *scanState) skipFile(reason string) {
+	st.updateMetrics(func(m *core.FileScanMetrics) {
+		if m.FileSkipReasons == nil {
+			m.FileSkipReasons = map[string]int{}
+		}
+		m.FilesSkipped++
+		m.FileSkipReasons[reason]++
+	})
+}
+
+func (st *scanState) recordFileReason(reason string) {
+	st.updateMetrics(func(m *core.FileScanMetrics) {
+		if m.FileSkipReasons == nil {
+			m.FileSkipReasons = map[string]int{}
+		}
+		m.FileSkipReasons[reason]++
+	})
+}
+
+func (st *scanState) excludeDirectory(reason string) {
+	st.updateMetrics(func(m *core.FileScanMetrics) {
+		if m.DirectorySkipReasons == nil {
+			m.DirectorySkipReasons = map[string]int{}
+		}
+		m.DirectoriesExcluded++
+		m.DirectorySkipReasons[reason]++
+	})
+}
+
+func appendBoundedYARAStderr(existing, next string) string {
+	next = strings.TrimSpace(next)
+	if next == "" {
+		return existing
+	}
+	if existing != "" {
+		existing += "\n"
+	}
+	const limit = 2048
+	remaining := limit - len(existing)
+	if remaining <= 0 {
+		return existing[:limit]
+	}
+	if len(next) > remaining {
+		next = next[:remaining]
+	}
+	return existing + next
+}
+
+var endogenousCorvusSignatures = map[string]map[string]bool{
+	"RECON_BLOODHOUND": {
+		"bloodhound": true, "sharphound": true, "invoke-bloodhound": true,
+	},
+	"LATERAL_CME": {
+		"crackmapexec": true, "invoke-smbexec": true,
+	},
+	"LATERAL_CRACKMAPEXEC": {
+		"crackmapexec": true, "invoke-smbexec": true, "invoke-wmiexec": true,
+	},
+	"LATERAL_IMPACKET": {
+		"secretsdump": true, "gettgt": true, "getst": true, "ntlmrelayx": true,
+	},
+	"PRIVESC_POTATO": {
+		"juicypotato": true, "printspoofer": true, "godpotato": true,
+	},
+}
+
+var endogenousCorvusYARARules = map[string]bool{
+	"malware_rules:PowerShell_Invoke_Mimikatz":                     true,
+	"malware_rules:PowerShell_Empire":                              true,
+	"malware_rules:Impacket_Tools":                                 true,
+	"malware_rules:Suspicious_PE_Packer":                           true,
+	"stealer_loader_rules:Loader_BazarLoader":                      true,
+	"stealer_loader_rules:Loader_IcedID":                           true,
+	"stealer_loader_rules:HackTool_Rubeus":                         true,
+	"suspicious_indicators:Suspicious_PowerShell_Download_Execute": true,
+}
+
+func executableModulePath(path string) string {
+	info, err := buildinfo.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return info.Path
+}
+
+func isEndogenousCorvusSignature(modulePath, signatureID string, matched []string) bool {
+	vocabulary := endogenousCorvusSignatures[signatureID]
+	if modulePath != corvusModulePath || len(vocabulary) == 0 || len(matched) == 0 {
+		return false
+	}
+	for _, value := range matched {
+		if !vocabulary[strings.ToLower(value)] {
+			return false
 		}
 	}
+	return true
+}
+
+func hasYARATag(match yaraMatch, tag string) bool {
+	for _, candidate := range match.Tags {
+		if candidate == tag {
+			return true
+		}
+	}
+	return false
+}
+
+func isEndogenousCorvusYARAMatch(modulePath string, match yaraMatch) bool {
+	if modulePath != corvusModulePath || hasYARATag(match, "corvus_high_specificity") {
+		return false
+	}
+	return endogenousCorvusYARARules[match.Namespace+":"+match.Rule]
+}
+
+func classifyYARAMatch(match yaraMatch) (core.EvidenceClass, core.RiskLevel, int) {
+	community := strings.HasPrefix(strings.ToLower(match.Namespace), "community_")
+	highSpecificity := hasYARATag(match, "corvus_high_specificity")
+	if !community && highSpecificity {
+		return core.EvidenceConfirmedIndicator, core.RiskHigh, 90
+	}
+	return core.EvidenceAnomaly, core.RiskHigh, 60
+}
+
+func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, error) {
+	findings, _, err := s.ScanWithMetrics(ctx, cfg)
+	return findings, err
+}
+
+func (s *Scanner) ScanWithMetrics(ctx context.Context, cfg *core.Config) ([]core.Finding, *core.CollectorMetrics, error) {
+	metrics := &core.FileScanMetrics{
+		FullDisk:             cfg.FullDisk,
+		FileSkipReasons:      map[string]int{},
+		DirectorySkipReasons: map[string]int{},
+		DirectoryReadErrors:  map[string]int{},
+	}
+	collectorMetrics := &core.CollectorMetrics{FileScan: metrics}
+	contentStarted := time.Now()
 
 	var yara *yaraEngine
+	var yaraStatus yaraLoadStatus
 	if cfg.SigpackDir != "" {
-		yara = newYaraEngine(filepath.Join(cfg.SigpackDir, "tp", "yara"), cfg.EnableCommunityYARA)
+		yara, yaraStatus = loadYaraEngine(ctx, filepath.Join(cfg.SigpackDir, "tp", "yara"), cfg.EnableCommunityYARA, cfg.YARAExecutableSHA256)
 		// The curated local list is the only revocation source; no CRL or
 		// OCSP request is made during an offline scan.
 		wintrust.SetRevokedListPath(filepath.Join(cfg.SigpackDir, "tp", "revoked_certs.txt"))
 	} else {
 		wintrust.SetRevokedListPath("")
+		_, yaraStatus = loadYaraEngine(ctx, "", cfg.EnableCommunityYARA, cfg.YARAExecutableSHA256)
 	}
 	st := &scanState{
+		ctx:          ctx,
 		badHashes:    collectorutil.LoadIOCFile(cfg.SigpackDir, filepath.Join("tp", "bad_hashes.txt")),
 		engine:       loadSignatures(cfg.SigpackDir),
 		yara:         yara,
+		metrics:      metrics,
+		progress:     cfg.FileProgress,
 		seenHashes:   map[string]bool{},
 		hashPaths:    map[string][]string{},
 		hashFindings: map[string][]int{},
 		seenTitles:   map[string]bool{},
 	}
+	metrics.ContentLoadSeconds = time.Since(contentStarted).Seconds()
+	metrics.HashIndicatorsLoaded = len(st.badHashes)
+	metrics.StringSignaturesLoaded = st.engine.count()
+	metrics.YARABuildAvailable = yaraStatus.BuildAvailable
+	metrics.YARAEnabled = yaraStatus.Enabled
+	metrics.YARAExecutableSource = yaraStatus.ExecutableSource
+	metrics.YARAExecutableVersion = yaraStatus.ExecutableVersion
+	metrics.YARAExecutableSHA256 = yaraStatus.ExecutableSHA256
+	metrics.YARASourceFilesLoaded = yaraStatus.SourceFilesLoaded
+	metrics.YARARulesLoaded = yaraStatus.RulesLoaded
+	metrics.YARALoadFailures = yaraStatus.LoadFailures
+	metrics.YARAFailureReason = yaraStatus.FailureReason
+	metrics.YARAProcessInvocations = yaraStatus.ProcessInvocations
+	metrics.YARAExitCodes = yaraStatus.ExitCodes
+	metrics.YARAStderr = yaraStatus.Stderr
+	metrics.YARACumulativeSeconds = yaraStatus.Duration.Seconds()
 	if len(st.badHashes) > 0 {
 		fmt.Printf("  [i] %d bad hashes loaded\n", len(st.badHashes))
 	}
 	fmt.Printf("  [i] %d string signatures loaded\n", st.engine.count())
-	if st.yara != nil {
-		fmt.Printf("  [i] YARA engine loaded: %d rule file(s)\n", st.yara.count())
+	if metrics.YARAEnabled {
+		fmt.Printf("  [i] YARA enabled: %d compiled rule(s) from %d source file(s), %d load failure(s)\n",
+			metrics.YARARulesLoaded, metrics.YARASourceFilesLoaded, metrics.YARALoadFailures)
 	} else {
-		fmt.Println("  [i] YARA not available (build without -tags yara or no rules dir)")
+		fmt.Printf("  [!] YARA unavailable: %s\n", metrics.YARAFailureReason)
 	}
 
 	// Phase A: collect candidate paths (sequential walk).
 	var paths []string
 	depthLimit := maxDepth
-	if cfg.DeepScan {
-		// Deep scans intentionally traverse the complete selected filesystem.
+	if cfg.FullDisk {
+		// Full scans intentionally traverse the complete selected filesystem.
 		// The directory exclusion list still protects pseudo filesystems and
 		// other paths that cannot contain useful executable evidence.
 		depthLimit = int(^uint(0) >> 1)
 	}
-	for _, dir := range defaultScanDirs(cfg.DeepScan) {
+	dirs := scanDirs(cfg)
+	metrics.RootsConfigured = len(dirs)
+	metrics.MaxDepth = depthLimit
+	if len(dirs) == 0 {
+		return st.findings, collectorMetrics, core.NewPartialCoverageError(false, "no file roots were discovered")
+	}
+	discoveryStarted := time.Now()
+	for _, dir := range dirs {
 		if ctx.Err() != nil {
-			return st.findings, ctx.Err()
+			metrics.DiscoverySeconds = time.Since(discoveryStarted).Seconds()
+			if cfg.FileProgress != nil {
+				cfg.FileProgress(core.FileProgress{Phase: "discovery", Discovered: metrics.FilesDiscovered})
+			}
+			return st.findings, collectorMetrics, ctx.Err()
 		}
 		st.collect(ctx, dir, 0, depthLimit, &paths)
 	}
+	metrics.DiscoverySeconds = time.Since(discoveryStarted).Seconds()
+	metrics.DiscoveryCompleted = ctx.Err() == nil
+	if ctx.Err() != nil {
+		if cfg.FileProgress != nil {
+			cfg.FileProgress(core.FileProgress{Phase: "discovery", Discovered: metrics.FilesDiscovered})
+		}
+		return st.findings, collectorMetrics, ctx.Err()
+	}
+	if cfg.FileProgress != nil {
+		cfg.FileProgress(core.FileProgress{Phase: "discovery", Discovered: metrics.FilesDiscovered})
+		cfg.FileProgress(core.FileProgress{Phase: "analysis", Total: len(paths)})
+	}
 	fmt.Printf("  [i] %d target files queued\n", len(paths))
 
-	// Phase B: parallel analysis — workers adapt to CPU count and always
-	// leave one core free (legacy lightweight-mode philosophy).
+	// Phase B: workers adapt to CPU count, leaving one core free where possible.
 	workers := min(4, max(1, runtime.NumCPU()-1))
+	analysisStarted := time.Now()
 	jobs := make(chan string)
 	var wg sync.WaitGroup
+	var completed atomic.Int64
 	for w := 0; w < workers; w++ {
+		workerID := w
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for p := range jobs {
+			for {
+				if cfg.FileWorkers != nil && workerID >= int(cfg.FileWorkers.Load()) {
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(250 * time.Millisecond):
+						continue
+					}
+				}
 				select {
 				case <-ctx.Done():
 					return
-				default:
+				case p, ok := <-jobs:
+					if !ok {
+						return
+					}
+					st.scanFile(p, strings.ToLower(filepath.Ext(p)))
+					n := int(completed.Add(1))
+					st.updateMetrics(func(m *core.FileScanMetrics) { m.FilesAnalysisCompleted++ })
+					if cfg.FileProgress != nil && (n == len(paths) || n%100 == 0) {
+						cfg.FileProgress(core.FileProgress{Phase: "analysis", Completed: n, Total: len(paths)})
+					}
 				}
-				st.scanFile(p, strings.ToLower(filepath.Ext(p)))
 			}
 		}()
 	}
-	for i, p := range paths {
+	for _, p := range paths {
 		select {
 		case <-ctx.Done():
 			close(jobs)
 			wg.Wait()
-			return st.findings, ctx.Err()
+			metrics.AnalysisSeconds = time.Since(analysisStarted).Seconds()
+			return st.findings, collectorMetrics, ctx.Err()
 		case jobs <- p:
-		}
-		if i%1000 == 0 && i > 0 {
-			fmt.Printf("  [i] %d/%d files analysed...\n", i, len(paths))
 		}
 	}
 	close(jobs)
 	wg.Wait()
+	metrics.AnalysisSeconds = time.Since(analysisStarted).Seconds()
+	metrics.AnalysisCompleted = ctx.Err() == nil && int(completed.Load()) == len(paths)
+	if ctx.Err() != nil {
+		return st.findings, collectorMetrics, ctx.Err()
+	}
 
 	fmt.Printf("  [i] %d files scanned, %d finding(s)\n", st.filesScanned, len(st.findings))
-	return st.findings, nil
+	var coverageIssues []string
+	if !metrics.YARAEnabled || metrics.YARALoadFailures > 0 || metrics.FileSkipReasons["yara_scan_error"] > 0 {
+		coverageIssues = append(coverageIssues, fmt.Sprintf(
+			"YARA coverage unavailable or incomplete: enabled=%t rules=%d load_failures=%d scan_failures=%d reason=%s",
+			metrics.YARAEnabled, metrics.YARARulesLoaded, metrics.YARALoadFailures,
+			metrics.FileSkipReasons["yara_scan_error"], metrics.YARAFailureReason))
+	}
+	if hasCoverageLimitingFileScanFailure(metrics) {
+		coverageIssues = append(coverageIssues, fmt.Sprintf(
+			"file analysis incomplete: directory_read_errors=%d oversized_candidates=%d hash_open_errors=%d hash_read_errors=%d signature_errors=%d yara_stat_errors=%d",
+			metrics.DirectorySkipReasons["read_error"], metrics.FileSkipReasons["over_hash_limit"],
+			metrics.FileSkipReasons["hash_open_error"], metrics.FileSkipReasons["hash_read_error"], metrics.FileSkipReasons["signature_read_error"]+metrics.FileSkipReasons["signature_stat_error"],
+			metrics.FileSkipReasons["yara_stat_error"]))
+	}
+	if len(coverageIssues) > 0 {
+		return st.findings, collectorMetrics, core.NewPartialCoverageError(false, "%s", strings.Join(coverageIssues, "; "))
+	}
+	return st.findings, collectorMetrics, nil
+}
+
+func hasCoverageLimitingFileScanFailure(metrics *core.FileScanMetrics) bool {
+	if metrics == nil {
+		return false
+	}
+	if metrics.DirectorySkipReasons["read_error"] > 0 {
+		return true
+	}
+	for _, reason := range []string{
+		"metadata_error", "over_hash_limit", "hash_open_error", "hash_read_error", "hash_changed_or_over_limit", "signature_read_error", "signature_changed_or_over_limit", "signature_stat_error", "yara_stat_error",
+	} {
+		if metrics.FileSkipReasons[reason] > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // installerPolicy decides the Layer-3 signature-aware shortcut for a PE
@@ -253,12 +517,61 @@ func installerPolicy(trusted, revoked, isInstaller, heuristics bool) (int, bool)
 	return 0, false
 }
 
+func installerEvidenceClass(confidence int) core.EvidenceClass {
+	if confidence > 0 {
+		return core.EvidenceContext
+	}
+	return core.EvidenceAnomaly
+}
+
+func newYARAFinding(path string, match yaraMatch) core.Finding {
+	class, risk, confidence := classifyYARAMatch(match)
+	f := core.NewFinding(moduleName, risk,
+		fmt.Sprintf("YARA rule match: %s — %s", match.Rule, filepath.Base(path)),
+		fmt.Sprintf("File matched YARA rule '%s' (namespace %s).", match.Rule, match.Namespace))
+	f.EvidenceClass = class
+	f.Confidence = confidence
+	f.Details = map[string]any{
+		"path": path, "yara_rule": match.Rule,
+		"tags": strings.Join(match.Tags, ","), "detection": "YARA",
+	}
+	if class == core.EvidenceConfirmedIndicator {
+		f.MitreID = "T1204.002"
+		f.Remediation = "Preserve the file and investigate the validated rule context before response action."
+	} else {
+		f.MitreID = ""
+		f.Remediation = "Review rule provenance, matched content, file provenance, and independent execution evidence."
+	}
+	return f
+}
+
 func (st *scanState) collect(ctx context.Context, dir string, depth, depthLimit int, out *[]string) {
 	if depth > depthLimit {
+		st.excludeDirectory("depth_limit")
 		return
+	}
+	if depth == 0 {
+		st.updateMetrics(func(m *core.FileScanMetrics) { m.RootsAttempted++ })
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
+		if depth == 0 {
+			st.updateMetrics(func(m *core.FileScanMetrics) { m.RootsUnavailable++ })
+		}
+		if depth > 0 && errors.Is(err, os.ErrNotExist) {
+			// A directory removed after its parent was listed is no longer
+			// part of the live scope; do not confuse churn with denied access.
+			st.excludeDirectory("disappeared")
+			return
+		}
+		kind := directoryReadErrorKind(err)
+		st.updateMetrics(func(m *core.FileScanMetrics) {
+			if m.DirectoryReadErrors == nil {
+				m.DirectoryReadErrors = map[string]int{}
+			}
+			m.DirectoryReadErrors[kind]++
+		})
+		st.excludeDirectory("read_error")
 		return
 	}
 	for _, e := range entries {
@@ -268,23 +581,70 @@ func (st *scanState) collect(ctx context.Context, dir string, depth, depthLimit 
 		default:
 		}
 		p := filepath.Join(dir, e.Name())
+		if e.Type()&os.ModeSymlink != 0 {
+			st.skipFile("symlink")
+			continue
+		}
 		if e.IsDir() {
 			name := strings.ToLower(e.Name())
 			if skipDirNames[name] || strings.HasPrefix(name, "go-build") {
+				reason := "basename:" + name
+				if strings.HasPrefix(name, "go-build") {
+					reason = "prefix:go-build"
+				}
+				st.excludeDirectory(reason)
 				continue // go-build = ephemeral Go test/build caches
 			}
 			st.collect(ctx, p, depth+1, depthLimit, out)
 			continue
 		}
-		if !targetExtensions[strings.ToLower(filepath.Ext(e.Name()))] && !hasNativeExecutableMagic(p) {
+		st.updateMetrics(func(m *core.FileScanMetrics) { m.FilesDiscovered++ })
+		if st.progress != nil && st.metrics.FilesDiscovered%5000 == 0 {
+			st.progress(core.FileProgress{Phase: "discovery", Discovered: st.metrics.FilesDiscovered})
+		}
+		if !candidateByName(runtime.GOOS, e.Name(), func() bool {
+			st.updateMetrics(func(m *core.FileScanMetrics) { m.NativeMagicProbes++ })
+			return hasNativeExecutableMagic(p)
+		}) {
+			st.skipFile("unsupported_type")
 			continue
 		}
 		info, err := e.Info()
-		if err != nil || info.Size() == 0 || info.Size() > maxHashSize {
+		if err != nil {
+			st.skipFile("metadata_error")
+			continue
+		}
+		if info.Size() == 0 {
+			st.skipFile("empty")
+			continue
+		}
+		if info.Size() > maxHashSize {
+			st.skipFile("over_hash_limit")
 			continue
 		}
 		*out = append(*out, p)
+		st.updateMetrics(func(m *core.FileScanMetrics) { m.FilesConsidered++ })
 	}
+}
+
+func directoryReadErrorKind(err error) string {
+	switch {
+	case errors.Is(err, os.ErrPermission):
+		return "permission_denied"
+	case errors.Is(err, os.ErrNotExist):
+		return "root_not_found"
+	default:
+		return "other"
+	}
+}
+
+func candidateByName(goos, name string, nativeMagic func() bool) bool {
+	if targetExtensions[strings.ToLower(filepath.Ext(name))] {
+		return true
+	}
+	// The fallback recognizes ELF and Mach-O only, so probing arbitrary
+	// non-target files cannot add Windows candidates.
+	return goos != "windows" && nativeMagic()
 }
 
 func hasNativeExecutableMagic(path string) bool {
@@ -310,19 +670,37 @@ func hasNativeExecutableMagic(path string) bool {
 }
 
 func (st *scanState) scanFile(path, ext string) {
-	if selfPath != "" {
-		if p, err := filepath.Abs(path); err == nil && strings.EqualFold(p, selfPath) {
-			return // never scan ourselves
-		}
-	}
 	st.mu.Lock()
 	st.filesScanned++
 	seenHashes := st.seenHashes
+	if st.metrics != nil {
+		st.metrics.FilesAnalysisAttempted++
+	}
 	st.mu.Unlock()
 
 	// ---- Layer 1: hash IOC (+ dedup anchor) ----
 	var sumHex string
-	sum, err := hashFile(path)
+	hashStarted := time.Now()
+	sum, bytesHashed, opened, err := hashFileMeasured(path)
+	st.updateMetrics(func(m *core.FileScanMetrics) {
+		m.HashCumulativeSeconds += time.Since(hashStarted).Seconds()
+		if opened {
+			m.FilesOpened++
+		}
+		if err == nil {
+			m.FilesHashed++
+			m.BytesHashed += bytesHashed
+		}
+	})
+	if err != nil {
+		if errors.Is(err, errFileChanged) || errors.Is(err, errFileOverLimit) {
+			st.recordFileReason("hash_changed_or_over_limit")
+		} else if opened {
+			st.recordFileReason("hash_read_error")
+		} else {
+			st.recordFileReason("hash_open_error")
+		}
+	}
 	if err == nil {
 		sumHex = hex.EncodeToString(sum[:])
 		st.mu.Lock()
@@ -338,6 +716,7 @@ func (st *scanState) scanFile(path, ext string) {
 		}
 		st.mu.Unlock()
 		if dup {
+			st.skipFile("duplicate_hash")
 			return // identical binary already processed
 		}
 		if st.badHashes[strings.ToLower(sumHex)] {
@@ -351,53 +730,141 @@ func (st *scanState) scanFile(path, ext string) {
 				"detection": "Hash Match",
 			}
 			f.MitreID = "T1204.002"
-			f.Remediation = "Quarantine or delete the file; run a full AV scan."
+			f.Remediation = "Preserve the file and metadata, prevent further execution, and follow validated incident-response procedures."
 			st.addFinding(f)
+			st.skipFile("known_hash_short_circuit")
 			return // definitive — no further analysis needed
 		}
 	}
+	modulePath := ""
+	modulePathChecked := false
+	getModulePath := func() string {
+		if !modulePathChecked {
+			modulePathReader := st.modulePath
+			if modulePathReader == nil {
+				modulePathReader = executableModulePath
+			}
+			modulePath = modulePathReader(path)
+			modulePathChecked = true
+		}
+		return modulePath
+	}
 
 	// ---- Layer 2: string signatures ----
-	if info, err := os.Stat(path); err == nil && info.Size() <= maxSigScanSize {
-		if data, err := os.ReadFile(path); err == nil {
-			lower := []byte(strings.ToLower(string(data)))
-			for _, m := range st.engine.scanContent(ext, lower) {
+	signatureStarted := time.Now()
+	if info, statErr := os.Stat(path); statErr == nil && info.Size() <= maxSigScanSize {
+		if data, readErr := readBoundedFile(path, maxSigScanSize); readErr == nil {
+			st.updateMetrics(func(m *core.FileScanMetrics) {
+				m.FilesStringScanned++
+				m.BytesStringScanned += int64(len(data))
+			})
+			if ext == ".ps1" {
+				if signals := powershellsyntax.LayeredLoaderSignals(string(data)); len(signals) > 0 {
+					f := core.NewFinding(moduleName, core.RiskMedium,
+						"Layered PowerShell loader syntax in file: "+filepath.Base(path),
+						"The file contains Base64 decoding, decryption, decompression, and dynamic script-block creation syntax. File presence does not establish execution or malicious use.")
+					f.Kind = "file.powershell_layered_loader_syntax"
+					f.EvidenceClass = core.EvidenceAnomaly
+					f.Confidence = 80
+					f.Details = map[string]any{"path": path, "signals": signals, "detection": "PowerShell syntax"}
+					if sumHex != "" {
+						f.Details["sha256"] = sumHex
+					}
+					f.Remediation = "Verify the script's owner and deployment source; inspect independent execution evidence before drawing a security conclusion."
+					st.addFinding(f)
+				}
+			}
+			lower := bytes.ToLower(data)
+			matches := st.engine.scanContent(ext, lower)
+			if len(matches) > 0 {
+				modulePath = getModulePath()
+			}
+			for _, m := range matches {
+				if isEndogenousCorvusSignature(modulePath, m.sig.ID, m.matched) {
+					continue
+				}
 				f := core.NewFinding(moduleName,
 					severityToRisk(m.sig.Severity),
-					fmt.Sprintf("Malware signature: %s — %s", m.sig.Name, filepath.Base(path)),
-					fmt.Sprintf("File contains strings matching %s (%s).", m.sig.Name, m.sig.ID))
-				f.Confidence = 90
+					fmt.Sprintf("String pattern match: %s - %s", m.sig.Name, filepath.Base(path)),
+					fmt.Sprintf("File contains strings associated with %s (%s); this does not establish execution or maliciousness.", m.sig.Name, m.sig.ID))
+				f.EvidenceClass = core.EvidenceAnomaly
+				f.Confidence = 55
 				f.Details = map[string]any{
 					"path": path, "signature_id": m.sig.ID,
 					"matched_strings": strings.Join(m.matched, ", "),
 					"detection":       "Signature Match",
 				}
-				f.MitreID = "T1204.002"
-				f.Remediation = "Delete or quarantine the file."
+				f.MitreID = ""
+				f.Remediation = "Review the matched strings, file provenance, signature, and independent execution evidence."
 				applySignedVendorDowngrade(&f, path)
 				st.addFinding(f)
 			}
+		} else {
+			if errors.Is(readErr, errFileOverLimit) || errors.Is(readErr, errFileChanged) {
+				st.recordFileReason("signature_changed_or_over_limit")
+			} else {
+				st.recordFileReason("signature_read_error")
+			}
 		}
+	} else if statErr != nil {
+		st.recordFileReason("signature_stat_error")
+	} else {
+		st.recordFileReason("signature_over_limit")
 	}
+	st.updateMetrics(func(m *core.FileScanMetrics) {
+		m.SignatureCumulativeSeconds += time.Since(signatureStarted).Seconds()
+	})
 
 	// ---- Layer 2b: YARA rules (when built with -tags yara) ----
 	if st.yara != nil {
-		if info, err := os.Stat(path); err == nil && info.Size() <= 32*1024*1024 {
-			for _, m := range st.yara.scanFile(path) {
-				f := core.NewFinding(moduleName, core.RiskHigh,
-					fmt.Sprintf("YARA rule match: %s — %s", m.Rule, filepath.Base(path)),
-					fmt.Sprintf("File matched YARA rule '%s' (namespace %s).",
-						m.Rule, m.Namespace))
-				f.Confidence = 88
-				f.Details = map[string]any{
-					"path": path, "yara_rule": m.Rule,
-					"tags": strings.Join(m.Tags, ","), "detection": "YARA",
+		yaraStarted := time.Now()
+		if info, statErr := os.Stat(path); statErr == nil && info.Size() <= 32*1024*1024 {
+			scanCtx := st.ctx
+			if scanCtx == nil {
+				scanCtx = context.Background()
+			}
+			result, scanErr := st.yara.scanFileContext(scanCtx, path)
+			st.updateMetrics(func(m *core.FileScanMetrics) {
+				m.YARACumulativeSeconds += time.Since(yaraStarted).Seconds()
+				m.YARAProcessInvocations += result.Invocations
+				if m.YARAExitCodes == nil {
+					m.YARAExitCodes = map[string]int{}
 				}
-				f.MitreID = "T1204.002"
-				f.Remediation = "Quarantine the file; investigate rule context."
-				applySignedVendorDowngrade(&f, path)
+				for code, count := range result.ExitCodes {
+					m.YARAExitCodes[code] += count
+				}
+				m.YARAStderr = appendBoundedYARAStderr(m.YARAStderr, result.Stderr)
+				if scanErr == nil {
+					m.FilesYARAScanned++
+					m.BytesYARAScanned += info.Size()
+				}
+			})
+			if scanErr != nil {
+				st.recordFileReason("yara_scan_error")
+				if result.FailureReason != "" {
+					st.recordFileReason("yara_" + result.FailureReason)
+				}
+			}
+			if len(result.Matches) > 0 {
+				modulePath = getModulePath()
+			}
+			for _, m := range result.Matches {
+				if isEndogenousCorvusYARAMatch(modulePath, m) {
+					continue
+				}
+				f := newYARAFinding(path, m)
+				if f.EvidenceClass == core.EvidenceAnomaly {
+					applySignedVendorDowngrade(&f, path)
+					softenTrustedGenericYARA(&f, wintrust.CheckFileSignature(path))
+				}
 				st.addFinding(f)
 			}
+		} else if statErr != nil {
+			st.recordFileReason("yara_stat_error")
+			st.updateMetrics(func(m *core.FileScanMetrics) { m.YARACumulativeSeconds += time.Since(yaraStarted).Seconds() })
+		} else {
+			st.recordFileReason("yara_over_limit")
+			st.updateMetrics(func(m *core.FileScanMetrics) { m.YARACumulativeSeconds += time.Since(yaraStarted).Seconds() })
 		}
 	}
 
@@ -407,7 +874,12 @@ func (st *scanState) scanFile(path, ext string) {
 	default:
 		return
 	}
+	peStarted := time.Now()
 	pe := analyzePE(path)
+	st.updateMetrics(func(m *core.FileScanMetrics) {
+		m.PEFilesAnalysisAttempted++
+		m.PECumulativeSeconds += time.Since(peStarted).Seconds()
+	})
 	if pe == nil {
 		return
 	}
@@ -415,6 +887,10 @@ func (st *scanState) scanFile(path, ext string) {
 
 	hasHeuristics := len(pe.packerSections) > 0 ||
 		len(pe.highEntropy) > 0 || len(pe.rwxSections) > 0
+	if hasHeuristics && getModulePath() == corvusModulePath {
+		st.skipFile("verified_corvus_expected_pe")
+		return
+	}
 
 	// ---- Signature-aware risk policy (Sprint 7 port, Faz 3) ----
 	sig := wintrust.CheckFileSignature(path)
@@ -429,6 +905,7 @@ func (st *scanState) scanFile(path, ext string) {
 						"known installer framework — compressed payload is expected. "+
 						"Recorded for audit parity; suppressed findings would hide stolen-cert abuse.")
 				f.Confidence = 15
+				f.EvidenceClass = installerEvidenceClass(conf)
 				f.Details = map[string]any{
 					"path": path, "sha256": sumHex,
 					"fp_reason":       "trusted-signed installer payload",
@@ -448,6 +925,7 @@ func (st *scanState) scanFile(path, ext string) {
 						"packed/high-entropy/RWX sections. Expected for installers, "+
 						"protectors and JIT-heavy software; noted for audit.")
 				f.Confidence = 20
+				f.EvidenceClass = installerEvidenceClass(conf)
 				f.Details = map[string]any{
 					"path": path, "sha256": sumHex,
 					"fp_reason":       "Trusted-root signature (embedded or catalog)",
@@ -475,6 +953,7 @@ func (st *scanState) scanFile(path, ext string) {
 				}
 				f := core.NewFinding(moduleName, core.RiskInfo, title, desc)
 				f.Confidence = 30
+				f.EvidenceClass = installerEvidenceClass(conf)
 				f.Details = details
 				f.MitreID = "T1027.002"
 				f.Remediation = "No action needed if installer source is trusted."
@@ -491,6 +970,7 @@ func (st *scanState) scanFile(path, ext string) {
 			f := core.NewFinding(moduleName, core.RiskInfo, title,
 				"This is a packing utility, not packed malware.")
 			f.Confidence = 85
+			f.EvidenceClass = core.EvidenceContext
 			f.Details = map[string]any{
 				"path": path, "sha256": sumHex,
 				"fp_reason":       "Binary is a packer tool itself",
@@ -503,38 +983,42 @@ func (st *scanState) scanFile(path, ext string) {
 		return
 	}
 
-	emit := func(kind, title, desc string, risk core.RiskLevel, conf int, extra map[string]any) {
+	emit := func(kind, title, desc, remediation string, risk core.RiskLevel, conf int, extra map[string]any) {
 		if !st.tryClaimTitle(title + "|" + sumHex) {
 			return
 		}
 		f := core.NewFinding(moduleName, risk, title, desc)
 		f.Kind = kind
+		f.EvidenceClass = core.EvidenceAnomaly
 		f.Confidence = conf
 		d := map[string]any{"path": path, "sha256": sumHex}
 		for k, v := range extra {
 			d[k] = v
 		}
 		f.Details = d
-		f.MitreID = "T1027.002"
-		f.Remediation = "Investigate origin; submit to sandbox if unexpected."
+		f.MitreID = ""
+		f.Remediation = remediation
 		st.addFinding(f)
 	}
 
 	if len(pe.packerSections) > 0 {
 		emit("file.packed", fmt.Sprintf("Packed executable detected: %s", base),
 			fmt.Sprintf("PE contains known packer section(s): %s.", strings.Join(pe.packerSections, ", ")),
+			"Verify file provenance and signer; inspect the named packer sections and sandbox only if the file is unexpected.",
 			core.RiskHigh, 55,
 			map[string]any{"packer_sections": pe.packerSections})
 	}
 	if len(pe.highEntropy) > 0 {
 		emit("file.high_entropy", fmt.Sprintf("High-entropy PE sections: %s", base),
-			"PE sections with entropy >7.0 (packed/encrypted).",
+			"PE sections with entropy >7.0 were observed. Compression or encryption can explain this; the measurement alone does not establish packing or maliciousness.",
+			"Verify file provenance and signer; inspect the high-entropy sections for expected compression or encryption.",
 			core.RiskMedium, 40,
 			map[string]any{"high_entropy_sections": pe.highEntropy})
 	}
 	if len(pe.rwxSections) > 0 {
 		emit("file.rwx_section", fmt.Sprintf("RWX PE sections: %s", base),
 			"PE has writable+executable sections — possible self-modifying code.",
+			"Verify signer and provenance; inspect writable-executable sections and corroborate with runtime behavior.",
 			core.RiskMedium, 45,
 			map[string]any{"rwx_sections": pe.rwxSections})
 	}
@@ -566,16 +1050,63 @@ func isPackerToolItself(path, basename string) bool {
 }
 
 func hashFile(path string) ([32]byte, error) {
+	out, _, _, err := hashFileMeasured(path)
+	return out, err
+}
+
+func hashFileMeasured(path string) ([32]byte, int64, bool, error) {
 	var out [32]byte
 	f, err := os.Open(path)
 	if err != nil {
-		return out, err
+		return out, 0, false, err
 	}
 	defer f.Close()
+	before, err := f.Stat()
+	if err != nil {
+		return out, 0, true, err
+	}
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return out, err
+	n, err := io.Copy(h, io.LimitReader(f, maxHashSize+1))
+	if err != nil {
+		return out, n, true, err
+	}
+	if n > maxHashSize {
+		return out, n, true, errFileOverLimit
+	}
+	after, err := f.Stat()
+	if err != nil {
+		return out, n, true, err
+	}
+	if before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) || n != before.Size() {
+		return out, n, true, errFileChanged
 	}
 	copy(out[:], h.Sum(nil))
-	return out, nil
+	return out, n, true, nil
+}
+
+func readBoundedFile(path string, limit int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	before, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, errFileOverLimit
+	}
+	after, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) || int64(len(data)) != before.Size() {
+		return nil, errFileChanged
+	}
+	return data, nil
 }

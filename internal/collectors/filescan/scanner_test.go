@@ -1,14 +1,151 @@
 package filescan
 
 import (
+	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/rayk0l/corvus/internal/core"
 )
+
+func TestBoundedFileRead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sample.ps1")
+	if err := os.WriteFile(path, []byte("ordinary"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readBoundedFile(path, 8); err != nil || string(got) != "ordinary" {
+		t.Fatalf("bounded read = %q, %v", got, err)
+	}
+	if _, err := readBoundedFile(path, 7); !errors.Is(err, errFileOverLimit) {
+		t.Fatalf("over-limit read = %v", err)
+	}
+}
+
+func TestSignatureSearchDoesNotCopyLargeFilePerNeedle(t *testing.T) {
+	content := make([]byte, 2<<20)
+	copy(content[len(content)-12:], "marker-found")
+	needle := []byte("marker-found")
+	if !contains(content, needle) || contains(content, []byte("missing-marker")) {
+		t.Fatal("byte search result changed")
+	}
+	if allocations := testing.AllocsPerRun(20, func() { contains(content, needle) }); allocations != 0 {
+		t.Fatalf("signature search allocated %.1f times per needle", allocations)
+	}
+}
+
+func TestWindowsScanDirsIncludeAllAccessibleProfiles(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows profile scope")
+	}
+	cfg := &core.Config{UserProfiles: []core.UserProfile{
+		{SID: "one", Path: `C:\Users\One`, Accessible: true},
+		{SID: "two", Path: `D:\Profiles\Two`, Accessible: true},
+		{SID: "blocked", Path: `C:\Users\Blocked`, Accessible: false},
+	}}
+	joined := strings.Join(scanDirs(cfg), "|")
+	for _, path := range []string{`C:\Users\One\Downloads`, `D:\Profiles\Two\Downloads`} {
+		if !strings.Contains(joined, path) {
+			t.Fatalf("profile root %s missing from %q", path, joined)
+		}
+	}
+	if strings.Contains(joined, "Blocked") {
+		t.Fatalf("inaccessible profile entered scan roots: %q", joined)
+	}
+}
+
+func TestFullFileScanReportsUnavailableRootAndCancellation(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing")
+	cfg := &core.Config{FullDisk: true, FileRoots: []string{missing}}
+	result := core.Run(context.Background(), New(), cfg)
+	if result.Status != core.StatusPartial || result.Metrics == nil || result.Metrics.FileScan.RootsUnavailable != 1 || result.Metrics.FileScan.AnalysisCompleted == false {
+		t.Fatalf("missing root result=%+v", result)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	result = core.Run(ctx, New(), cfg)
+	if result.Status != core.StatusFailed || result.Metrics == nil || result.Metrics.FileScan.DiscoveryCompleted {
+		t.Fatalf("cancelled result=%+v", result)
+	}
+}
+
+func TestDirectoryChurnDoesNotHideActualReadFailures(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "vanished")
+	metrics := &core.FileScanMetrics{}
+	st := &scanState{metrics: metrics}
+	var paths []string
+	st.collect(context.Background(), missing, 1, maxDepth, &paths)
+	if metrics.DirectorySkipReasons["disappeared"] != 1 ||
+		metrics.DirectorySkipReasons["read_error"] != 0 || hasCoverageLimitingFileScanFailure(metrics) {
+		t.Fatalf("transient nested directory classified as coverage failure: %+v", metrics)
+	}
+	st.collect(context.Background(), missing, 0, maxDepth, &paths)
+	if metrics.RootsUnavailable != 1 || metrics.DirectoryReadErrors["root_not_found"] != 1 ||
+		!hasCoverageLimitingFileScanFailure(metrics) {
+		t.Fatalf("missing configured root was hidden: %+v", metrics)
+	}
+	if directoryReadErrorKind(os.ErrPermission) != "permission_denied" ||
+		directoryReadErrorKind(errors.New("I/O failure")) != "other" {
+		t.Fatal("directory read error categories changed")
+	}
+}
+
+func TestFullFileScanProgressCountsCompletedFiles(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "ordinary.ps1"), []byte("Write-Output 'ok'"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var progress []core.FileProgress
+	cfg := &core.Config{FullDisk: true, FileRoots: []string{root}, FileProgress: func(p core.FileProgress) { progress = append(progress, p) }}
+	result := core.Run(context.Background(), New(), cfg)
+	if result.Metrics == nil || !result.Metrics.FileScan.AnalysisCompleted || result.Metrics.FileScan.FilesAnalysisCompleted != 1 {
+		t.Fatalf("metrics=%+v", result.Metrics)
+	}
+	if len(progress) < 3 || progress[0].Phase != "discovery" || progress[len(progress)-1].Phase != "analysis" || progress[len(progress)-1].Completed != 1 || progress[len(progress)-1].Total != 1 {
+		t.Fatalf("progress=%+v", progress)
+	}
+}
+
+func TestLayeredPowerShellFileObservationIsSupportingAndRedacted(t *testing.T) {
+	for _, tc := range []struct {
+		name, source string
+		want         bool
+	}{
+		{"layered", `$data=[Convert]::FromBase64String('SECRET_VALUE'); $plain=Invoke-AesDecrypt $data; $gz=[IO.Compression.GZipStream]::new($plain); $sb=[ScriptBlock]::Create($code); & $sb`, true},
+		{"benign packaging", `$data=[Convert]::FromBase64String($text); $plain=Invoke-AesDecrypt $data; $gz=[IO.Compression.GZipStream]::new($plain)`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "sample.ps1")
+			if err := os.WriteFile(path, []byte(tc.source), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			st := &scanState{badHashes: map[string]bool{}, engine: &signatureEngine{}, seenHashes: map[string]bool{}, hashPaths: map[string][]string{}, hashFindings: map[string][]int{}, seenTitles: map[string]bool{}}
+			st.scanFile(path, ".ps1")
+			var hit *core.Finding
+			for i := range st.findings {
+				if st.findings[i].Kind == "file.powershell_layered_loader_syntax" {
+					hit = &st.findings[i]
+				}
+			}
+			if (hit != nil) != tc.want {
+				t.Fatalf("hit=%v want=%t", hit, tc.want)
+			}
+			if hit != nil {
+				if hit.EvidenceClass != core.EvidenceAnomaly || core.Assess([]core.Result{{Findings: []core.Finding{*hit}}}, true, false).Verdict != core.VerdictNoIndicators {
+					t.Fatalf("syntax escalated: %+v", hit)
+				}
+				if strings.Contains(fmt.Sprint(hit), "SECRET_VALUE") {
+					t.Fatal("script content leaked into finding")
+				}
+			}
+		})
+	}
+}
 
 // makePE builds a minimal-but-valid PE for parser tests.
 func makePE(t *testing.T, sections []peSectionSpec, tail []byte) string {
@@ -129,6 +266,288 @@ func TestSignatureEngineMatchAny(t *testing.T) {
 	}
 }
 
+func TestSignatureEngineDoesNotIdentifyFamilyFromOnlyShortGenericTokens(t *testing.T) {
+	eng := &signatureEngine{sigs: []signatureDef{{
+		ID: "LATERAL_IMPACKET", Name: "Impacket Toolkit", Severity: "CRITICAL",
+		Strings:  []string{"secretsdump", "getTGT", "getST", "ntlmrelayx"},
+		MatchAny: true, FileTypes: []string{".exe"},
+	}}}
+	if matches := eng.scanContent(".exe", []byte("getTGT getST")); len(matches) != 0 {
+		t.Fatalf("generic PingCastle strings identified Impacket: %+v", matches)
+	}
+}
+
+func TestStringSignatureFindingIsSupportingAnomaly(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sample.exe")
+	if err := os.WriteFile(path, []byte("prefix sekurlsa::logonpasswords suffix"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := &scanState{
+		badHashes: map[string]bool{},
+		engine: &signatureEngine{sigs: []signatureDef{{
+			ID: "TEST_STRING", Name: "Test family", Severity: "CRITICAL",
+			Strings: []string{"sekurlsa::logonpasswords"}, MatchAny: true,
+			FileTypes: []string{".exe"},
+		}}},
+		seenHashes: map[string]bool{}, hashPaths: map[string][]string{},
+		hashFindings: map[string][]int{}, seenTitles: map[string]bool{},
+	}
+	st.scanFile(path, ".exe")
+	if len(st.findings) != 1 {
+		t.Fatalf("got %d findings, want one string observation", len(st.findings))
+	}
+	f := st.findings[0]
+	if f.EvidenceClass != core.EvidenceAnomaly || f.Confidence != 55 || f.MitreID != "" {
+		t.Fatalf("string finding semantics = class %s confidence %d mitre %q", f.EvidenceClass, f.Confidence, f.MitreID)
+	}
+	combined := strings.ToLower(f.Title + " " + f.Description + " " + f.Remediation)
+	for _, forbidden := range []string{"malware signature", "delete", "quarantine", "executed"} {
+		if strings.Contains(combined, forbidden) {
+			t.Errorf("string-only finding contains unsupported %q claim: %s", forbidden, combined)
+		}
+	}
+}
+
+func TestCorvusBuildIdentitySkipsOnlyEndogenousStringCollision(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "renamed-scanner.exe")
+	if err := os.WriteFile(path, []byte("SharpHound Invoke-BloodHound"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := &scanState{
+		badHashes: map[string]bool{},
+		engine: &signatureEngine{sigs: []signatureDef{{
+			ID: "RECON_BLOODHOUND", Name: "BloodHound", Severity: "CRITICAL",
+			Strings: []string{"SharpHound", "Invoke-BloodHound"}, MatchAny: true,
+			FileTypes: []string{".exe"},
+		}}},
+		modulePath: func(string) string { return "github.com/rayk0l/corvus/cmd/corvus" },
+		seenHashes: map[string]bool{}, hashPaths: map[string][]string{},
+		hashFindings: map[string][]int{}, seenTitles: map[string]bool{},
+	}
+	st.scanFile(path, ".exe")
+	if len(st.findings) != 0 {
+		t.Fatalf("Corvus endogenous strings produced findings: %+v", st.findings)
+	}
+
+	st.modulePath = func(string) string { return "example.com/not-corvus" }
+	st.seenHashes = map[string]bool{}
+	st.hashPaths = map[string][]string{}
+	st.findings = nil
+	st.scanFile(path, ".exe")
+	if len(st.findings) != 1 || st.findings[0].EvidenceClass != core.EvidenceAnomaly {
+		t.Fatalf("non-Corvus file received identity exemption: %+v", st.findings)
+	}
+}
+
+func TestCorvusEndogenousSignatureIDsAreExplicitlyBounded(t *testing.T) {
+	module := "github.com/rayk0l/corvus/cmd/corvus"
+	for id, matched := range map[string][]string{
+		"RECON_BLOODHOUND":     {"SharpHound"},
+		"LATERAL_CME":          {"CrackMapExec"},
+		"LATERAL_CRACKMAPEXEC": {"CrackMapExec", "Invoke-SMBExec", "Invoke-WMIExec"},
+		"LATERAL_IMPACKET":     {"secretsdump"},
+		"PRIVESC_POTATO":       {"PrintSpoofer"},
+	} {
+		if !isEndogenousCorvusSignature(module, id, matched) {
+			t.Errorf("known endogenous signature %q not suppressed for exact Corvus identity", id)
+		}
+	}
+	for _, tc := range []struct {
+		module, id string
+		matched    []string
+	}{
+		{module: "", id: "RECON_BLOODHOUND", matched: []string{"SharpHound"}},
+		{module: "example.com/not-corvus", id: "RECON_BLOODHOUND", matched: []string{"SharpHound"}},
+		{module: module, id: "UNRELATED_RULE", matched: []string{"SharpHound"}},
+		{module: module, id: "RECON_BLOODHOUND", matched: []string{"unrelated-content"}},
+	} {
+		if isEndogenousCorvusSignature(tc.module, tc.id, tc.matched) {
+			t.Errorf("unexpected identity exemption for module=%q id=%q", tc.module, tc.id)
+		}
+	}
+}
+
+func TestPEHeuristicsRemainSupportingAnomalies(t *testing.T) {
+	high := make([]byte, 4096)
+	for i := range high {
+		high[i] = byte(i % 251)
+	}
+	path := makePE(t, []peSectionSpec{{".odd", high, 0xE0000020}}, nil)
+	st := &scanState{
+		badHashes: map[string]bool{}, engine: &signatureEngine{},
+		seenHashes: map[string]bool{}, hashPaths: map[string][]string{},
+		hashFindings: map[string][]int{}, seenTitles: map[string]bool{},
+	}
+	st.scanFile(path, ".exe")
+	if len(st.findings) == 0 {
+		t.Fatal("expected PE heuristic observations")
+	}
+	for _, f := range st.findings {
+		if f.EvidenceClass != core.EvidenceAnomaly {
+			t.Errorf("%s class=%s want ANOMALY", f.Kind, f.EvidenceClass)
+		}
+		if strings.Contains(strings.ToLower(f.Remediation), "quarantine") {
+			t.Errorf("weak PE heuristic recommends quarantine: %+v", f)
+		}
+	}
+}
+
+func TestVerifiedCorvusBuildSuppressesOnlyExpectedPECharacteristics(t *testing.T) {
+	high := make([]byte, 4096)
+	for i := range high {
+		high[i] = byte(i % 251)
+	}
+	path := makePE(t, []peSectionSpec{{".odd", high, 0xE0000020}}, nil)
+	st := &scanState{
+		badHashes: map[string]bool{}, engine: &signatureEngine{},
+		modulePath: func(string) string { return "github.com/rayk0l/corvus/cmd/corvus" },
+		seenHashes: map[string]bool{}, hashPaths: map[string][]string{},
+		hashFindings: map[string][]int{}, seenTitles: map[string]bool{},
+	}
+	st.scanFile(path, ".exe")
+	if len(st.findings) != 0 {
+		t.Fatalf("verified Corvus expected PE characteristics produced noise: %+v", st.findings)
+	}
+}
+
+func TestPEHeuristicRemediationIsFindingSpecific(t *testing.T) {
+	high := make([]byte, 4096)
+	for i := range high {
+		high[i] = byte(i % 251)
+	}
+	path := makePE(t, []peSectionSpec{
+		{"upx0", []byte("UPX packed section fixture"), 0x60000020},
+		{".odd", high, 0xE0000020},
+	}, nil)
+	st := &scanState{
+		badHashes: map[string]bool{}, engine: &signatureEngine{},
+		seenHashes: map[string]bool{}, hashPaths: map[string][]string{},
+		hashFindings: map[string][]int{}, seenTitles: map[string]bool{},
+	}
+	st.scanFile(path, ".exe")
+	remediationByKind := map[string]string{}
+	for _, finding := range st.findings {
+		remediationByKind[finding.Kind] = strings.ToLower(finding.Remediation)
+	}
+	for kind, required := range map[string][]string{
+		"file.packed":       {"packer", "provenance"},
+		"file.high_entropy": {"entropy", "provenance"},
+		"file.rwx_section":  {"writable", "executable", "runtime"},
+	} {
+		text := remediationByKind[kind]
+		if text == "" {
+			t.Errorf("missing %s finding in %+v", kind, st.findings)
+			continue
+		}
+		for _, marker := range required {
+			if !strings.Contains(text, marker) {
+				t.Errorf("%s remediation %q missing %q", kind, text, marker)
+			}
+		}
+		for _, forbidden := range []string{"delete", "quarantine", "terminate"} {
+			if strings.Contains(text, forbidden) {
+				t.Errorf("%s remediation is destructive: %q", kind, text)
+			}
+		}
+	}
+}
+
+func TestExactHashWinsBeforeVerifiedCorvusExemption(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "corvus.exe")
+	if err := os.WriteFile(path, []byte("known malicious fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sum, err := hashFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := &scanState{
+		badHashes: map[string]bool{fmt.Sprintf("%x", sum): true}, engine: &signatureEngine{},
+		modulePath: func(string) string { return "github.com/rayk0l/corvus/cmd/corvus" },
+		seenHashes: map[string]bool{}, hashPaths: map[string][]string{},
+		hashFindings: map[string][]int{}, seenTitles: map[string]bool{},
+	}
+	st.scanFile(path, ".exe")
+	if len(st.findings) != 1 || st.findings[0].EvidenceClass != core.EvidenceConfirmedIndicator {
+		t.Fatalf("verified Corvus identity suppressed exact malicious hash: %+v", st.findings)
+	}
+}
+
+func TestYARAMatchClassificationUsesProvenanceAndSpecificity(t *testing.T) {
+	tests := []struct {
+		name  string
+		match yaraMatch
+		class core.EvidenceClass
+		conf  int
+	}{
+		{name: "curated tagged", match: yaraMatch{Namespace: "malware_rules", Tags: []string{"corvus_high_specificity"}}, class: core.EvidenceConfirmedIndicator, conf: 90},
+		{name: "curated untagged", match: yaraMatch{Namespace: "malware_rules"}, class: core.EvidenceAnomaly, conf: 60},
+		{name: "community cannot self-promote", match: yaraMatch{Namespace: "community_vendor_rule", Tags: []string{"corvus_high_specificity"}}, class: core.EvidenceAnomaly, conf: 60},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			class, risk, conf := classifyYARAMatch(tt.match)
+			if class != tt.class || risk != core.RiskHigh || conf != tt.conf {
+				t.Fatalf("classification=(%s,%s,%d), want (%s,HIGH,%d)", class, risk, conf, tt.class, tt.conf)
+			}
+		})
+	}
+}
+
+func TestVerifiedCorvusYARASuppressionIsExplicitAndPreservesHighSpecificity(t *testing.T) {
+	endogenous := yaraMatch{Namespace: "malware_rules", Rule: "PowerShell_Invoke_Mimikatz"}
+	if !isEndogenousCorvusYARAMatch(corvusModulePath, endogenous) {
+		t.Fatal("verified Corvus endogenous YARA collision was not recognized")
+	}
+	for _, match := range []yaraMatch{
+		{Namespace: "malware_rules", Rule: "PowerShell_Invoke_Mimikatz", Tags: []string{"corvus_high_specificity"}},
+		{Namespace: "community_vendor", Rule: "PowerShell_Invoke_Mimikatz"},
+		{Namespace: "malware_rules", Rule: "Unrelated_Rule"},
+	} {
+		if isEndogenousCorvusYARAMatch(corvusModulePath, match) {
+			t.Errorf("unrelated or high-specificity match was suppressed: %+v", match)
+		}
+	}
+	if isEndogenousCorvusYARAMatch("example.com/not-corvus", endogenous) {
+		t.Fatal("non-Corvus file received a YARA identity exemption")
+	}
+}
+
+func TestSupportingYARAFindingUsesNonDestructiveWording(t *testing.T) {
+	f := newYARAFinding(`C:\Samples\unknown.exe`, yaraMatch{Rule: "generic_rule", Namespace: "community_pack"})
+	if f.EvidenceClass != core.EvidenceAnomaly {
+		t.Fatalf("class=%s want ANOMALY", f.EvidenceClass)
+	}
+	text := strings.ToLower(f.Title + " " + f.Description + " " + f.Remediation)
+	for _, forbidden := range []string{"quarantine", "delete", "executed", "malicious file"} {
+		if strings.Contains(text, forbidden) {
+			t.Errorf("supporting YARA wording contains %q: %s", forbidden, text)
+		}
+	}
+}
+
+func TestCoverageLimitingFileScanFailures(t *testing.T) {
+	tests := []struct {
+		name    string
+		metrics *core.FileScanMetrics
+		want    bool
+	}{
+		{name: "complete", metrics: &core.FileScanMetrics{FileSkipReasons: map[string]int{"unsupported_type": 10}, DirectorySkipReasons: map[string]int{"depth_limit": 2}}},
+		{name: "oversized candidate", metrics: &core.FileScanMetrics{FileSkipReasons: map[string]int{"over_hash_limit": 1}}, want: true},
+		{name: "directory unreadable", metrics: &core.FileScanMetrics{DirectorySkipReasons: map[string]int{"read_error": 1}}, want: true},
+		{name: "hash open", metrics: &core.FileScanMetrics{FileSkipReasons: map[string]int{"hash_open_error": 1}}, want: true},
+		{name: "signature read", metrics: &core.FileScanMetrics{FileSkipReasons: map[string]int{"signature_read_error": 1}}, want: true},
+		{name: "YARA stat", metrics: &core.FileScanMetrics{FileSkipReasons: map[string]int{"yara_stat_error": 1}}, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := hasCoverageLimitingFileScanFailure(tt.metrics); got != tt.want {
+				t.Fatalf("hasCoverageLimitingFileScanFailure()=%t want %t", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestShannonEntropy(t *testing.T) {
 	zeros := make([]byte, 1024)
 	if e := shannonEntropy(zeros); e > 0.1 {
@@ -164,6 +583,124 @@ func TestHasNativeExecutableMagic(t *testing.T) {
 				t.Fatalf("hasNativeExecutableMagic() = %t, want %t", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestCollectDoesNotQueueUnixMagicOnWindows(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("windows-specific candidate policy")
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "extensionless"), []byte{0x7f, 'E', 'L', 'F'}, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	new(scanState).collect(context.Background(), dir, 0, maxDepth, &paths)
+	if len(paths) != 0 {
+		t.Fatalf("Windows collection queued Unix executable magic: %v", paths)
+	}
+}
+
+func TestCandidatePolicyPreservesPlatformScopeWithoutWindowsMagicProbe(t *testing.T) {
+	tests := []struct {
+		name       string
+		goos       string
+		filename   string
+		magic      bool
+		want       bool
+		wantProbes int
+	}{
+		{name: "Windows target extension", goos: "windows", filename: "sample.exe", want: true},
+		{name: "Windows extensionless Unix magic", goos: "windows", filename: "sample", magic: true, want: false},
+		{name: "Linux extensionless native magic", goos: "linux", filename: "sample", magic: true, want: true, wantProbes: 1},
+		{name: "Linux extensionless plain file", goos: "linux", filename: "sample", want: false, wantProbes: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			probes := 0
+			got := candidateByName(tt.goos, tt.filename, func() bool {
+				probes++
+				return tt.magic
+			})
+			if got != tt.want || probes != tt.wantProbes {
+				t.Fatalf("candidate=%t probes=%d, want candidate=%t probes=%d", got, probes, tt.want, tt.wantProbes)
+			}
+		})
+	}
+}
+
+func TestScanFileReportsMeasuredStages(t *testing.T) {
+	content := []byte("Write-Output benign")
+	path := filepath.Join(t.TempDir(), "benign.ps1")
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	metrics := &core.FileScanMetrics{FileSkipReasons: map[string]int{}, DirectorySkipReasons: map[string]int{}}
+	st := &scanState{
+		badHashes: map[string]bool{}, engine: &signatureEngine{}, metrics: metrics,
+		seenHashes: map[string]bool{}, hashPaths: map[string][]string{},
+		hashFindings: map[string][]int{}, seenTitles: map[string]bool{},
+	}
+	st.scanFile(path, ".ps1")
+	if metrics.FilesAnalysisAttempted != 1 || metrics.FilesOpened != 1 || metrics.FilesHashed != 1 || metrics.FilesStringScanned != 1 {
+		t.Fatalf("stage counts = %+v", metrics)
+	}
+	if metrics.BytesHashed != int64(len(content)) || metrics.BytesStringScanned != int64(len(content)) {
+		t.Fatalf("byte counts = %+v, want %d", metrics, len(content))
+	}
+}
+
+func TestCollectReportsScopeWithoutChangingCandidateSet(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "candidate.exe"), []byte("MZfixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "plain.txt"), []byte("plain"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "empty.ps1"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	large := filepath.Join(dir, "large.exe")
+	f, err := os.Create(large)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(maxHashSize + 1); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	excluded := filepath.Join(dir, "node_modules")
+	if err := os.Mkdir(excluded, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(excluded, "hidden.exe"), []byte("MZhidden"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	metrics := &core.FileScanMetrics{FileSkipReasons: map[string]int{}, DirectorySkipReasons: map[string]int{}}
+	st := &scanState{metrics: metrics}
+	var paths []string
+	st.collect(context.Background(), dir, 0, maxDepth, &paths)
+	if len(paths) != 1 || filepath.Base(paths[0]) != "candidate.exe" {
+		t.Fatalf("candidate set changed: %v", paths)
+	}
+	if metrics.FilesDiscovered != 4 || metrics.FilesConsidered != 1 || metrics.FilesSkipped != 3 || metrics.DirectoriesExcluded != 1 {
+		t.Fatalf("scope metrics = %+v", metrics)
+	}
+	for reason, want := range map[string]int{"unsupported_type": 1, "empty": 1, "over_hash_limit": 1} {
+		if metrics.FileSkipReasons[reason] != want {
+			t.Errorf("skip reason %q=%d want %d; all=%v", reason, metrics.FileSkipReasons[reason], want, metrics.FileSkipReasons)
+		}
+	}
+	if metrics.DirectorySkipReasons["basename:node_modules"] != 1 {
+		t.Fatalf("directory reasons = %v", metrics.DirectorySkipReasons)
+	}
+	if !hasCoverageLimitingFileScanFailure(metrics) {
+		t.Fatal("oversized executable was counted but did not limit coverage")
 	}
 }
 

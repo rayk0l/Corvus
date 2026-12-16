@@ -87,12 +87,10 @@ func extAllowed(s signatureDef, ext string) bool {
 // scanContent matches the (lowercased) file content against applicable
 // signatures.
 //
-// Anti-FP matching policy (fixes a latent legacy bug): short tool-name
-// tokens ("getST", "Rubeus", "ESC1") occur by chance inside megabytes of
-// binary/compressed data, so a SINGLE short hit must never fire. Rules:
-//   - match_any fires on >= 2 distinct string hits, OR
-//   - one hit whose needle is >= 10 chars (long enough to be meaningful)
-//   - non-match_any semantics unchanged (all strings required)
+// Anti-FP matching policy: short tool-name tokens ("getST", "Rubeus",
+// "ESC1") occur by chance and can coexist in legitimate security tools.
+// A match_any signature therefore requires at least one string of ten or
+// more characters. Non-match_any semantics remain unchanged.
 func (e *signatureEngine) scanContent(ext string, contentLower []byte) []sigMatch {
 	var matches []sigMatch
 	for _, s := range e.sigs {
@@ -116,7 +114,7 @@ func (e *signatureEngine) scanContent(ext string, contentLower []byte) []sigMatc
 		ok := false
 		switch {
 		case s.MatchAny:
-			ok = hits >= 2 || (hits == 1 && longest >= 10)
+			ok = hits > 0 && longest >= 10
 		default:
 			ok = hits == len(s.Strings) && len(s.Strings) > 0
 		}

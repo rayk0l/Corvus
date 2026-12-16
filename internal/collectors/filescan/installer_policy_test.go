@@ -1,6 +1,10 @@
 package filescan
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/rayk0l/corvus/internal/core"
+)
 
 // TestInstallerPolicyMatrix pins the Layer-3 signature-aware risk
 // policy as a pure decision matrix, including the revoked-certificate
@@ -33,5 +37,13 @@ func TestInstallerPolicyMatrix(t *testing.T) {
 					conf, shortcut, tc.wantConf, tc.wantShortcut)
 			}
 		})
+	}
+}
+
+func TestInstallerHeuristicShortcutsAreContext(t *testing.T) {
+	for _, confidence := range []int{15, 20, 30} {
+		if class := installerEvidenceClass(confidence); class != core.EvidenceContext {
+			t.Errorf("confidence %d class=%s want CONTEXT", confidence, class)
+		}
 	}
 }

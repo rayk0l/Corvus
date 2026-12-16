@@ -1,6 +1,7 @@
 package filescan
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -68,7 +69,7 @@ func hasMarker(head []byte) bool {
 }
 
 func contains(haystack, needle []byte) bool {
-	return strings.Index(string(haystack), string(needle)) >= 0
+	return bytes.Contains(haystack, needle)
 }
 
 func shannonEntropy(data []byte) float64 {
