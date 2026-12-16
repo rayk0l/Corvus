@@ -2,7 +2,9 @@ package attackvec
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -21,7 +23,9 @@ func (s *Scanner) Heavy() bool  { return false }
 func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, error) {
 	findings := make([]core.Finding, 0)
 	seenChm := map[string]bool{}
+	var diskImages []string
 	counted := 0
+	var failures []error
 
 	handle := func(p string, d fs.DirEntry) {
 		ext := strings.ToLower(filepath.Ext(d.Name()))
@@ -34,41 +38,33 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 				f.Details["staging_location"] = true
 			}
 			f.MitreID = mitre
-			f.Remediation = "Verify the origin; delete if unexpected."
+			f.Remediation = "Verify the origin and inspect surrounding evidence if unexpected."
 			return f
 		}
 
 		switch ext {
 		case ".lnk":
 			counted++
-			data, err := os.ReadFile(p)
+			file, err := os.Open(p)
+			if err != nil {
+				failures = append(failures, err)
+				return
+			}
+			data, err := io.ReadAll(io.LimitReader(file, maxRead*2+1))
+			file.Close()
 			if err != nil || len(data) > maxRead*2 {
+				failures = append(failures, fmt.Errorf("shortcut unreadable or over %d bytes: %s", maxRead*2, p))
 				return
 			}
 			if tok, bad := lnkSuspicious(data); bad {
 				findings = append(findings, mk(core.RiskHigh,
-					fmt.Sprintf("Weaponised shortcut: %s", d.Name()),
-					fmt.Sprintf("Shortcut payload references '%s'. Weaponised .lnk "+
-						"files are a common initial-access vector.", tok),
+					fmt.Sprintf("Suspicious shortcut command pattern: %s", d.Name()),
+					fmt.Sprintf("Shortcut bytes reference the combined behavior '%s'. This does not establish execution.", tok),
 					"T1204.002", 80))
 			}
-		case ".iso", ".img":
+		case ".iso", ".img", ".vhd", ".vhdx":
 			counted++
-			risk, conf := core.RiskMedium, 55
-			if staging {
-				risk, conf = core.RiskHigh, 70
-			}
-			findings = append(findings, mk(risk,
-				fmt.Sprintf("Disk image file: %s", d.Name()),
-				"Mounted images bypass Mark-of-the-Web; payloads inside run "+
-					"without the usual browser warning.",
-				"T1553.005", conf))
-		case ".vhd", ".vhdx":
-			counted++
-			findings = append(findings, mk(core.RiskHigh,
-				fmt.Sprintf("Virtual hard disk: %s", d.Name()),
-				"VHD images can hide full filesystems from casual inspection.",
-				"T1553.005", 70))
+			diskImages = append(diskImages, p)
 		case ".chm":
 			counted++
 			key := strings.ToLower(d.Name())
@@ -86,27 +82,39 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 				"T1218.001", conf)
 			if docs {
 				f.Details["fp_reason"] = reason
+				f.EvidenceClass = core.EvidenceContext
+				f.MitreID = ""
+			} else {
+				f.EvidenceClass = core.EvidenceAnomaly
 			}
 			seenChm[key] = true
 			findings = append(findings, f)
 		case ".xll":
 			counted++
-			findings = append(findings, mk(core.RiskHigh,
+			f := mk(core.RiskHigh,
 				fmt.Sprintf("Excel add-in (XLL): %s", d.Name()),
 				"XLL add-ins execute arbitrary code when loaded by Excel.",
-				"T1137.006", 75))
+				"T1137.006", 75)
+			f.EvidenceClass = core.EvidenceAnomaly
+			findings = append(findings, f)
 		}
 	}
 
-	for _, dir := range scanDirs() {
+	for _, dir := range scanDirsFor(cfg) {
 		err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
 			default:
 			}
-			if err != nil || d == nil {
-				return nil
+			if err != nil {
+				if p == dir && errors.Is(err, os.ErrNotExist) {
+					return nil // Downloads/Desktop/Temp may not exist for a valid profile.
+				}
+				return err
+			}
+			if d == nil {
+				return errors.New("directory entry unavailable")
 			}
 			if d.IsDir() {
 				name := strings.ToLower(d.Name())
@@ -118,10 +126,16 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 			handle(p, d)
 			return nil
 		})
-		if err == context.Canceled {
+		if err != nil {
+			failures = append(failures, err)
+		}
+		if ctx.Err() != nil {
 			break
 		}
 	}
+	if len(diskImages) > 0 {
+		findings = append(findings, diskImageFinding(diskImages))
+	}
 	fmt.Printf("  [i] %d artefact(s) reviewed\n", counted)
-	return findings, nil
+	return findings, errors.Join(append(failures, ctx.Err())...)
 }

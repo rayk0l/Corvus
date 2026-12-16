@@ -10,6 +10,7 @@ package persistence
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -29,11 +30,11 @@ type entryPattern struct {
 var entryPatterns = []entryPattern{
 	{re: regexp.MustCompile(`(?i)-enc\b|frombase64string`), description: "Encoded command", risk: core.RiskHigh, mitre: "T1059.001"},
 	{re: regexp.MustCompile(`(?i)\bIEX\b|invoke-expression`), description: "Invoke-Expression", risk: core.RiskHigh, mitre: "T1059.001"},
-	{re: regexp.MustCompile(`(?i)downloadstring|downloadfile|invoke-webrequest`), description: "Download cradle", risk: core.RiskHigh, mitre: "T1105"},
+	{re: regexp.MustCompile(`(?i)downloadstring|downloadfile|invoke-webrequest`), description: "Network retrieval method reference", risk: core.RiskHigh, mitre: "T1105"},
 	{re: regexp.MustCompile(`(?i)\bbitsadmin\b`), description: "BitsAdmin transfer", risk: core.RiskHigh, mitre: "T1197"},
-	{re: regexp.MustCompile(`(?i)certutil\s.*-urlcache`), description: "Certutil URL cache download", risk: core.RiskHigh, mitre: "T1105"},
+	{re: regexp.MustCompile(`(?i)certutil\s.*-urlcache`), description: "Certutil -urlcache syntax", risk: core.RiskHigh, mitre: "T1105"},
 	{re: regexp.MustCompile(`(?i)(curl|wget)\s+https?://.*\|\s*(ba)?sh`), description: "curl/wget pipe to shell", risk: core.RiskCritical, mitre: "T1059.004"},
-	{re: regexp.MustCompile(`(?i)/tmp/|\\temp\\|%TEMP%`), description: "Runs from Temp", risk: core.RiskMedium, mitre: "T1547.001"},
+	{re: regexp.MustCompile(`(?i)/tmp/|\\temp\\|%TEMP%`), description: "Temp path reference", risk: core.RiskMedium, mitre: "T1547.001"},
 }
 
 type rawEntry struct {
@@ -42,7 +43,7 @@ type rawEntry struct {
 	value  string // command or path content
 }
 
-func analyseEntries(ctx context.Context, entries []rawEntry) ([]core.Finding, error) {
+func analyseEntries(ctx context.Context, entries []rawEntry, includeSensitive bool) ([]core.Finding, error) {
 	findings := make([]core.Finding, 0)
 	for _, e := range entries {
 		if ctx != nil {
@@ -64,15 +65,18 @@ func analyseEntries(ctx context.Context, entries []rawEntry) ([]core.Finding, er
 				fmt.Sprintf("Suspicious persistence: %s — %s", p.description, e.name),
 				fmt.Sprintf("Persistence entry in %s matches '%s'.", e.source, p.description))
 			f.Kind = "persistence.suspicious"
+			f.EvidenceClass = core.EvidenceAnomaly
 			f.Confidence = 75
 			f.Details = map[string]any{
 				"source":  e.source,
 				"name":    e.name,
-				"value":   truncate(v, 500),
 				"pattern": p.description,
 			}
+			if includeSensitive {
+				f.Details["value"] = truncate(v, 500)
+			}
 			f.MitreID = p.mitre
-			f.Remediation = fmt.Sprintf("Review and remove the persistence entry in %s if unauthorized.", e.source)
+			f.Remediation = fmt.Sprintf("Preserve and verify the persistence entry in %s, including its owner, command provenance, and administrator intent.", e.source)
 			findings = append(findings, f)
 			break // one finding per entry — first (strongest listed) wins
 		}
@@ -95,9 +99,7 @@ func (s *Scanner) Name() string { return moduleName }
 func (s *Scanner) Heavy() bool  { return false }
 
 func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, error) {
-	entries, err := platformEntries()
-	if err != nil {
-		return nil, err
-	}
-	return analyseEntries(ctx, entries)
+	entries, err := platformEntries(cfg)
+	findings, analyseErr := analyseEntries(ctx, entries, cfg.IncludeSensitive)
+	return findings, errors.Join(err, analyseErr)
 }

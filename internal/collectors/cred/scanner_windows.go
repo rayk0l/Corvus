@@ -7,6 +7,7 @@ package cred
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,7 +16,10 @@ import (
 	"golang.org/x/sys/windows/registry"
 
 	"github.com/rayk0l/corvus/internal/core"
+	"github.com/rayk0l/corvus/internal/profiles"
 )
+
+const existenceOnlyCredentialRemediation = "Verify whether the artifact contains active secrets, review its existing access controls, and preserve relevant metadata before response action."
 
 const moduleName = "credential_scanner"
 
@@ -31,6 +35,14 @@ type filePattern struct {
 	desc    string
 	risk    core.RiskLevel
 	mitre   string
+}
+
+func markExistenceOnly(f *core.Finding) {
+	f.EvidenceClass = core.EvidenceExposure
+	if f.Details == nil {
+		f.Details = map[string]any{}
+	}
+	f.Details["observation_scope"] = "existence only; contents and values not read"
 }
 
 var sensitiveFiles = []filePattern{
@@ -60,19 +72,21 @@ var cloudPaths = []filePattern{
 }
 
 // findInHome walks the user profile (depth-capped) for a filename.
-func findInHome(name string, out *[]core.Finding, pat filePattern) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return
-	}
+func findInHome(ctx context.Context, home string, out *[]core.Finding) error {
 	const maxDepth = 4
+	patterns := map[string]filePattern{}
+	for _, pattern := range sensitiveFiles {
+		patterns[strings.ToLower(pattern.pattern)] = pattern
+	}
+	var failures []error
 	var walk func(p string, depth int)
 	walk = func(p string, depth int) {
-		if depth > maxDepth {
+		if depth > maxDepth || ctx.Err() != nil {
 			return
 		}
 		entries, err := os.ReadDir(p)
 		if err != nil {
+			failures = append(failures, err)
 			return
 		}
 		for _, e := range entries {
@@ -90,27 +104,26 @@ func findInHome(name string, out *[]core.Finding, pat filePattern) {
 				strings.HasPrefix(strings.ToLower(e.Name()), "id_") {
 				continue
 			}
-			if strings.EqualFold(e.Name(), name) {
+			if pat, found := patterns[strings.ToLower(e.Name())]; found {
 				f := core.NewFinding(moduleName, pat.risk,
 					fmt.Sprintf("Sensitive file: %s — %s", e.Name(), pat.desc),
 					fmt.Sprintf("Found at %s.", full))
 				f.Confidence = 60
 				f.Details = map[string]any{"path": full, "note": "existence only; contents not read"}
+				markExistenceOnly(&f)
 				f.MitreID = pat.mitre
-				f.Remediation = "Move secrets to a vault; restrict file permissions."
+				f.Remediation = existenceOnlyCredentialRemediation
 				*out = append(*out, f)
 			}
 		}
 	}
 	walk(home, 0)
+	return errors.Join(append(failures, ctx.Err())...)
 }
 
 // scanCloudPaths checks fixed relative paths under the user profile.
-func scanCloudPaths(out *[]core.Finding) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return
-	}
+func scanCloudPaths(home string, out *[]core.Finding) error {
+	var failures []error
 	for _, cp := range cloudPaths {
 		p := filepath.Join(home, cp.pattern)
 		if _, err := os.Stat(p); err == nil {
@@ -120,11 +133,15 @@ func scanCloudPaths(out *[]core.Finding) {
 			f.Confidence = 70
 			f.Details = map[string]any{
 				"path": p, "note": "existence only; contents not read"}
+			markExistenceOnly(&f)
 			f.MitreID = cp.mitre
-			f.Remediation = "Protect with OS permissions; rotate if exposure suspected."
+			f.Remediation = existenceOnlyCredentialRemediation
 			*out = append(*out, f)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			failures = append(failures, err)
 		}
 	}
+	return errors.Join(failures...)
 }
 
 // registryCredSources: EXISTENCE checks — values are never read.
@@ -135,8 +152,8 @@ type regSource struct {
 }
 
 var registrySources = []regSource{
-	{`Software\SimonTatham\PuTTY\Sessions`, "PuTTY", "saved sessions may hold host credentials"},
-	{`Software\Martin Prikryl\WinSCP 2\Sessions`, "WinSCP", "stored sessions with credentials"},
+	{`Software\SimonTatham\PuTTY\Sessions`, "PuTTY", "saved connection profiles may include sensitive configuration"},
+	{`Software\Martin Prikryl\WinSCP 2\Sessions`, "WinSCP", "stored session configuration may reference credentials"},
 	{`Software\TightVNC\Server`, "TightVNC", "stored VNC password hash"},
 	{`Software\ORL\WinVNC3`, "RealVNC", "stored VNC password hash"},
 }
@@ -163,6 +180,7 @@ func scanRegistry(out *[]core.Finding) {
 				"app": src.app, "count": len(subs),
 				"hive": "HKCU", "path": src.path,
 				"note": "existence only"}
+			markExistenceOnly(&f)
 			f.MitreID = "T1552.001"
 			*out = append(*out, f)
 		case len(vals) > 0 && strings.Contains(src.app, "VNC"):
@@ -171,10 +189,48 @@ func scanRegistry(out *[]core.Finding) {
 				fmt.Sprintf("%s (HKCU\\%s). Value NOT read.", src.desc, src.path))
 			f.Confidence = 50
 			f.Details = map[string]any{"app": src.app, "note": "existence only"}
+			markExistenceOnly(&f)
 			f.MitreID = "T1552.001"
 			*out = append(*out, f)
 		}
 	}
+}
+
+func scanProfileRegistry(profile core.UserProfile, out *[]core.Finding) error {
+	hive, err := profiles.OpenHive(profile)
+	if err != nil {
+		return err
+	}
+	defer hive.Close()
+	var failures []error
+	for _, src := range registrySources {
+		subs, subErr := hive.Subkeys(src.path)
+		values, valErr := hive.ValueNames(src.path)
+		if subErr != nil || valErr != nil {
+			failures = append(failures, errors.Join(subErr, valErr))
+			continue
+		}
+		if len(subs) > 0 {
+			f := core.NewFinding(moduleName, core.RiskMedium,
+				fmt.Sprintf("%s stored sessions observed (%d)", src.app, len(subs)),
+				fmt.Sprintf("%s. Session entries exist in user hive; values were not read.", src.desc))
+			f.Confidence = 55
+			f.Details = map[string]any{"app": src.app, "count": len(subs), "user_sid": profile.SID}
+			markExistenceOnly(&f)
+			f.Remediation = existenceOnlyCredentialRemediation
+			*out = append(*out, f)
+		} else if len(values) > 0 && strings.Contains(src.app, "VNC") {
+			f := core.NewFinding(moduleName, core.RiskMedium,
+				fmt.Sprintf("%s password entry present", src.app),
+				fmt.Sprintf("%s. A value name exists in the user hive; data was not read.", src.desc))
+			f.Confidence = 50
+			f.Details = map[string]any{"app": src.app, "user_sid": profile.SID}
+			markExistenceOnly(&f)
+			f.Remediation = existenceOnlyCredentialRemediation
+			*out = append(*out, f)
+		}
+	}
+	return errors.Join(failures...)
 }
 
 // scanWiFi lists saved Wi-Fi profiles (keys NOT dumped).
@@ -195,24 +251,46 @@ func scanWiFi(ctx context.Context, out *[]core.Finding) {
 	}
 	f := core.NewFinding(moduleName, core.RiskInfo,
 		fmt.Sprintf("Saved Wi-Fi profiles present (%d)", count),
-		fmt.Sprintf("%d wireless profiles stored. Passwords were NOT extracted "+
-			"(read-only policy); `netsh wlan show profile name=X key=clear` "+
-			"would reveal them to a local admin.", count))
+		fmt.Sprintf("%d wireless profile entries are stored. Passwords and key material were not extracted or read.", count))
 	f.Confidence = 40
 	f.Details = map[string]any{"count": count, "note": "keys not extracted"}
+	markExistenceOnly(&f)
 	f.MitreID = "T1552.001"
 	*out = append(*out, f)
 }
 
 func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, error) {
 	out := make([]core.Finding, 0)
-
-	for _, pat := range sensitiveFiles {
-		findInHome(pat.pattern, &out, pat)
+	var failures []error
+	if cfg != nil && len(cfg.UserProfiles) > 0 {
+		for _, profile := range cfg.UserProfiles {
+			if !profile.Accessible || profile.Path == "" {
+				continue
+			}
+			if err := findInHome(ctx, profile.Path, &out); err != nil {
+				failures = append(failures, err)
+			}
+			if err := scanCloudPaths(profile.Path, &out); err != nil {
+				failures = append(failures, err)
+			}
+			if err := scanProfileRegistry(profile, &out); err != nil {
+				failures = append(failures, err)
+			}
+		}
+	} else {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil, err
+		}
+		if err := findInHome(ctx, home, &out); err != nil {
+			failures = append(failures, err)
+		}
+		if err := scanCloudPaths(home, &out); err != nil {
+			failures = append(failures, err)
+		}
+		scanRegistry(&out)
 	}
-	scanCloudPaths(&out)
-	scanRegistry(&out)
 	scanWiFi(ctx, &out)
 
-	return out, nil
+	return out, errors.Join(append(failures, ctx.Err())...)
 }

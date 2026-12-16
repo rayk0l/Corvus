@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/rayk0l/corvus/internal/core"
 )
 
 // cronDirs holds standard cron spool/config locations.
@@ -18,7 +20,7 @@ func homeDir() string { return os.Getenv("HOME") }
 
 // platformEntries collects Linux autostart sources: user crontabs,
 // /etc/cron.d snippets, rc.local and systemd user units.
-func platformEntries() ([]rawEntry, error) {
+func platformEntries(_ *core.Config) ([]rawEntry, error) {
 	var entries []rawEntry
 	var files []string
 

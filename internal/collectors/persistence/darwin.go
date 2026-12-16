@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/rayk0l/corvus/internal/core"
 )
 
 // launchDirs are the macOS autostart locations.
@@ -19,7 +21,7 @@ func homeDir() string { return os.Getenv("HOME") }
 // platformEntries collects macOS LaunchAgent/Daemon plists. Full plist
 // XML parsing lands later; grepping raw content catches /tmp payloads
 // and download-and-execute patterns reliably enough for triage.
-func platformEntries() ([]rawEntry, error) {
+func platformEntries(_ *core.Config) ([]rawEntry, error) {
 	var entries []rawEntry
 
 	dirs := append([]string{}, launchDirs...)

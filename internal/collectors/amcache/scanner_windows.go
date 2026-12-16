@@ -6,6 +6,7 @@ package amcache
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/rayk0l/corvus/internal/collectorutil"
 	"github.com/rayk0l/corvus/internal/core"
+	"github.com/rayk0l/corvus/internal/profiles"
 )
 
 const moduleName = "amcache_scanner"
@@ -26,13 +28,25 @@ func (s *Scanner) Name() string { return moduleName }
 func (s *Scanner) Heavy() bool  { return false }
 
 func toolFinding(source, path, desc string, risk core.RiskLevel, mitre string) core.Finding {
+	if source == "MUICache" {
+		f := core.NewFinding(moduleName, core.RiskInfo,
+			fmt.Sprintf("Tool-name reference (MUICache): %s", filepath.Base(path)),
+			fmt.Sprintf("%s. MUICache records a shell metadata association and does not establish execution.", desc))
+		f.EvidenceClass = core.EvidenceContext
+		f.Confidence = 40
+		f.Details = map[string]any{"source": source, "path": path}
+		f.MitreID = ""
+		f.Remediation = "Confirm whether the referenced tool is expected; seek independent execution evidence if relevant."
+		return f
+	}
 	f := core.NewFinding(moduleName, risk,
-		fmt.Sprintf("Attack tool evidence (%s): %s", source, filepath.Base(path)),
-		fmt.Sprintf("%s. Evidence in %s registry artefact.", desc, source))
-	f.Confidence = 75
+		fmt.Sprintf("Tool-name history reference (%s): %s", source, filepath.Base(path)),
+		fmt.Sprintf("%s. The %s registry artifact can support execution history but does not establish malicious use.", desc, source))
+	f.EvidenceClass = core.EvidenceAnomaly
+	f.Confidence = 65
 	f.Details = map[string]any{"source": source, "path": path}
 	f.MitreID = mitre
-	f.Remediation = "Investigate the tool's execution context."
+	f.Remediation = "Review the tool's provenance and surrounding activity for suspicious context."
 	return f
 }
 
@@ -157,9 +171,70 @@ func scanMUICache(out *[]core.Finding) {
 
 func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, error) {
 	findings := make([]core.Finding, 0)
-	scanUserAssist(&findings)
+	var failures []error
+	if cfg != nil && len(cfg.UserProfiles) > 0 {
+		for _, profile := range cfg.UserProfiles {
+			if ctx.Err() != nil {
+				return findings, ctx.Err()
+			}
+			if profile.NotPresent {
+				continue
+			}
+			hive, err := profiles.OpenHive(profile)
+			if err != nil {
+				failures = append(failures, fmt.Errorf("user hive %s: %w", profile.SID, err))
+				continue
+			}
+			if err := scanProfileHive(hive, &findings); err != nil {
+				failures = append(failures, fmt.Errorf("user hive %s: %w", profile.SID, err))
+			}
+			hive.Close()
+		}
+	} else {
+		scanUserAssist(&findings)
+		scanMUICache(&findings)
+	}
 	scanBAMDAM(&findings)
-	scanMUICache(&findings)
 	fmt.Printf("  [i] %d execution-artefact finding(s)\n", len(findings))
+	if len(failures) > 0 {
+		return findings, core.NewPartialCoverageError(false, "execution artefact sources unavailable: %v", errors.Join(failures...))
+	}
 	return findings, nil
+}
+
+func scanProfileHive(hive *profiles.Hive, out *[]core.Finding) error {
+	base := `SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\UserAssist`
+	guids, err := hive.Subkeys(base)
+	if err != nil {
+		return err
+	}
+	for _, guid := range guids {
+		values, err := hive.ValueNames(base + `\` + guid + `\Count`)
+		if err != nil {
+			return err
+		}
+		for _, value := range values {
+			decoded := collectorutil.ROT13(value)
+			if !strings.HasSuffix(strings.ToLower(decoded), ".exe") {
+				continue
+			}
+			if hit, found := collectorutil.MatchSuspiciousTool(strings.ToLower(filepath.Base(decoded))); found {
+				*out = append(*out, toolFinding("UserAssist", decoded, hit.Desc, hit.Risk, hit.MitreID))
+			}
+		}
+	}
+	values, err := hive.ValueNames(`SOFTWARE\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache`)
+	if err != nil {
+		return err
+	}
+	for _, value := range values {
+		name := strings.TrimSuffix(value, ".FriendlyAppName")
+		if !strings.HasSuffix(strings.ToLower(name), ".exe") {
+			continue
+		}
+		if hit, found := collectorutil.MatchSuspiciousTool(strings.ToLower(filepath.Base(name))); found {
+			*out = append(*out, toolFinding("MUICache", name, hit.Desc, hit.Risk, hit.MitreID))
+		}
+	}
+	return nil
 }

@@ -6,7 +6,9 @@ package browser
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -85,12 +87,59 @@ func browserRoots() [][2]string {
 	return roots
 }
 
+func browserRootsFor(cfg *core.Config) [][2]string {
+	if runtime.GOOS != "windows" || cfg == nil || len(cfg.UserProfiles) == 0 {
+		return browserRoots()
+	}
+	var roots [][2]string
+	for _, profile := range cfg.UserProfiles {
+		if !profile.Accessible || profile.Path == "" {
+			continue
+		}
+		local := filepath.Join(profile.Path, "AppData", "Local")
+		roaming := filepath.Join(profile.Path, "AppData", "Roaming")
+		roots = append(roots,
+			[2]string{"Chrome", filepath.Join(local, `Google\Chrome\User Data`)},
+			[2]string{"Edge", filepath.Join(local, `Microsoft\Edge\User Data`)},
+			[2]string{"Brave", filepath.Join(local, `BraveSoftware\Brave-Browser\User Data`)},
+			[2]string{"Opera", filepath.Join(roaming, `Opera Software\Opera Stable`)})
+	}
+	return roots
+}
+
+func readBounded(path string, limit int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%s exceeds %d-byte read limit", path, limit)
+	}
+	return data, nil
+}
+
 // profileDirs finds Default + Profile* directories under a User Data root.
 func profileDirs(root string) []string {
+	dirs, _ := profileDirsChecked(root)
+	return dirs
+}
+
+func profileDirsChecked(root string) ([]string, error) {
 	var out []string
+	if st, err := os.Stat(filepath.Join(root, "Extensions")); err == nil && st.IsDir() {
+		out = append(out, root)
+	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
-		return out
+		if errors.Is(err, os.ErrNotExist) {
+			return out, nil
+		}
+		return out, err
 	}
 	for _, e := range entries {
 		n := strings.ToLower(e.Name())
@@ -98,7 +147,7 @@ func profileDirs(root string) []string {
 			out = append(out, filepath.Join(root, e.Name()))
 		}
 	}
-	return out
+	return out, nil
 }
 
 type manifest struct {
@@ -110,17 +159,70 @@ type manifest struct {
 	HostPerms   []string `json:"host_permissions"`
 }
 
+type browserPreferences struct {
+	Extensions struct {
+		Settings map[string]struct {
+			FromWebstore bool `json:"from_webstore"`
+			Location     int  `json:"location"`
+		} `json:"settings"`
+	} `json:"extensions"`
+}
+
+type extensionProvenance string
+
+const (
+	provenanceStore      extensionProvenance = "store"
+	provenanceUnpacked   extensionProvenance = "unpacked"
+	provenanceEnterprise extensionProvenance = "enterprise_policy"
+	provenanceUnknown    extensionProvenance = "unknown"
+)
+
+func extensionProvenanceByID(profile string) map[string]extensionProvenance {
+	ids, _ := extensionProvenanceChecked(profile)
+	return ids
+}
+
+func extensionProvenanceChecked(profile string) (map[string]extensionProvenance, error) {
+	ids := map[string]extensionProvenance{}
+	var failures []error
+	// Chromium's protected state is authoritative when both files describe an ID.
+	for _, name := range []string{"Preferences", "Secure Preferences"} {
+		path := filepath.Join(profile, name)
+		data, err := readBounded(path, 16*1024*1024)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				failures = append(failures, err)
+			}
+			continue
+		}
+		var preferences browserPreferences
+		if err := json.Unmarshal(data, &preferences); err != nil {
+			failures = append(failures, fmt.Errorf("parse %s: %w", path, err))
+			continue
+		}
+		for id, setting := range preferences.Extensions.Settings {
+			switch {
+			case setting.Location == 7 || setting.Location == 9:
+				ids[id] = provenanceEnterprise
+			case setting.Location == 4:
+				ids[id] = provenanceUnpacked
+			case setting.FromWebstore:
+				ids[id] = provenanceStore
+			default:
+				ids[id] = provenanceUnknown
+			}
+		}
+	}
+	return ids, errors.Join(failures...)
+}
+
 // analyseExtension applies the legacy decision table to one extension.
-func analyseExtension(browserName, extID, extPath string, m manifest) []core.Finding {
+func analyseExtension(browserName, extID, extPath string, provenance extensionProvenance, m manifest) []core.Finding {
 	name := m.Name
-	if name == "" || strings.HasPrefix(name, "__MSG_") {
-		return nil
-	}
-	switch name {
-	case "Chrome PDF Viewer", "Chrome Web Store":
-		return nil
-	}
 	if knownMaliciousIDs[extID] {
+		if name == "" || strings.HasPrefix(name, "__MSG_") {
+			name = extID
+		}
 		f := core.NewFinding(moduleName, core.RiskCritical,
 			fmt.Sprintf("Known malicious extension: %s", name),
 			fmt.Sprintf("Extension '%s' (%s) is on the malicious list.", name, extID))
@@ -129,8 +231,15 @@ func analyseExtension(browserName, extID, extPath string, m manifest) []core.Fin
 		f.Details = map[string]any{
 			"extension_id": extID, "browser": browserName, "path": extPath}
 		f.MitreID = "T1176"
-		f.Remediation = "Remove immediately; check for data exfiltration."
+		f.Remediation = "Preserve extension metadata, verify the local indicator source and extension identity, then follow approved response procedures."
 		return []core.Finding{f}
+	}
+	if name == "" || strings.HasPrefix(name, "__MSG_") {
+		return nil
+	}
+	switch name {
+	case "Chrome PDF Viewer", "Chrome Web Store":
+		return nil
 	}
 
 	permSet := map[string]bool{}
@@ -158,52 +267,75 @@ func analyseExtension(browserName, extID, extPath string, m manifest) []core.Fin
 		}
 	}
 
-	sideloaded := !strings.Contains(m.UpdateURL, "clients2.google.com") &&
-		!strings.Contains(m.UpdateURL, "edge.microsoft.com")
+	storeInstalled := provenance == provenanceStore
+	nonStore := !storeInstalled
 
-	if len(risky) >= 3 || (sideloaded && len(risky) >= 2) {
+	if len(risky) >= 3 || (nonStore && len(risky) >= 2) {
 		risk := core.RiskMedium
-		if len(risky) >= 3 && sideloaded {
+		if len(risky) >= 3 && provenance == provenanceUnpacked {
 			risk = core.RiskHigh
 		}
-		title := fmt.Sprintf("Sideloaded extension with risky permissions: %s", name)
-		if !sideloaded {
+		title := fmt.Sprintf("Extension with risky permissions and unverified install provenance: %s", name)
+		switch provenance {
+		case provenanceStore:
 			title = fmt.Sprintf("Extension with risky permissions: %s", name)
+		case provenanceUnpacked:
+			title = fmt.Sprintf("Sideloaded extension with risky permissions: %s", name)
+		case provenanceEnterprise:
+			title = fmt.Sprintf("Policy-installed extension with risky permissions: %s", name)
 		}
 		f := core.NewFinding(moduleName, risk, title,
 			fmt.Sprintf("'%s' v%s requests %d high-risk permission(s): %s.",
 				name, m.Version, len(risky), truncate(strings.Join(risky, ", "), 200)))
-		f.Confidence = 70
+		f.EvidenceClass = core.EvidenceContext
+		f.Confidence = 60
+		if provenance == provenanceUnknown {
+			f.Confidence = 50
+		}
+		if provenance == provenanceUnpacked {
+			f.EvidenceClass = core.EvidenceAnomaly
+			f.Confidence = 70
+		}
 		f.Details = map[string]any{
 			"extension_id": extID, "name": name, "version": m.Version,
 			"browser": browserName, "path": extPath,
-			"sideloaded":        sideloaded,
-			"risky_permissions": risky[:min(len(risky), 8)],
+			"install_provenance": string(provenance),
+			"risky_permissions":  risky[:min(len(risky), 8)],
 		}
-		f.MitreID = "T1176"
-		f.Remediation = "Review and remove the extension if not required."
+		if provenance == provenanceUnpacked {
+			f.MitreID = "T1176"
+		}
+		f.Remediation = "Verify the extension's installation source, policy owner, requested permissions, and business need before response action."
 		return []core.Finding{f}
 	}
 	return nil
 }
 
 // collectFromDir scans <extdir>/<id>/<ver>/manifest.json layouts.
-func collectFromDir(ctx context.Context, findings *[]core.Finding, browserName, extBase string) {
+func collectFromDir(ctx context.Context, findings *[]core.Finding, browserName, extBase string, provenance map[string]extensionProvenance) error {
 	ids, err := os.ReadDir(extBase)
 	if err != nil {
-		return
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
 	}
+	var failures []error
 	for _, id := range ids {
 		select {
 		case <-ctx.Done():
-			return
+			return ctx.Err()
 		default:
 		}
 		if !id.IsDir() {
 			continue
 		}
 		idDir := filepath.Join(extBase, id.Name())
-		vers, _ := os.ReadDir(idDir)
+		vers, err := os.ReadDir(idDir)
+		if err != nil {
+			failures = append(failures, err)
+			continue
+		}
 		best := ""
 		for _, v := range vers {
 			if v.IsDir() {
@@ -216,17 +348,24 @@ func collectFromDir(ctx context.Context, findings *[]core.Finding, browserName, 
 		if best == "" {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(best, "manifest.json"))
+		data, err := readBounded(filepath.Join(best, "manifest.json"), 1024*1024)
 		if err != nil {
+			failures = append(failures, err)
 			continue
 		}
 		var m manifest
-		if json.Unmarshal(data, &m) != nil {
+		if err := json.Unmarshal(data, &m); err != nil {
+			failures = append(failures, err)
 			continue
 		}
+		installProvenance := provenance[id.Name()]
+		if installProvenance == "" {
+			installProvenance = provenanceUnknown
+		}
 		*findings = append(*findings,
-			analyseExtension(browserName, id.Name(), best, m)...)
+			analyseExtension(browserName, id.Name(), best, installProvenance, m)...)
 	}
+	return errors.Join(failures...)
 }
 
 func min(a, b int) int {
@@ -246,13 +385,25 @@ func truncate(s string, n int) string {
 func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, error) {
 	findings := make([]core.Finding, 0)
 	total := 0
-	for _, br := range browserRoots() {
-		for _, prof := range profileDirs(br[1]) {
-			collectFromDir(ctx, &findings, br[0],
-				filepath.Join(prof, "Extensions"))
+	var failures []error
+	for _, br := range browserRootsFor(cfg) {
+		profiles, err := profileDirsChecked(br[1])
+		if err != nil {
+			failures = append(failures, fmt.Errorf("%s browser root: %w", br[0], err))
+			continue
+		}
+		for _, prof := range profiles {
+			provenance, provenanceErr := extensionProvenanceChecked(prof)
+			if provenanceErr != nil {
+				failures = append(failures, provenanceErr)
+			}
+			if err := collectFromDir(ctx, &findings, br[0],
+				filepath.Join(prof, "Extensions"), provenance); err != nil {
+				failures = append(failures, err)
+			}
 			total++
 		}
 	}
 	fmt.Printf("  [i] %d browser profile(s) scanned\n", total)
-	return findings, nil
+	return findings, errors.Join(failures...)
 }

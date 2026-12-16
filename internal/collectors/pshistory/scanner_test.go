@@ -1,6 +1,10 @@
 package pshistory
 
 import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/rayk0l/corvus/internal/core"
@@ -11,6 +15,39 @@ func TestPatternTableIntegrity(t *testing.T) {
 		if pat.re == nil || pat.desc == "" || pat.mitre == "" {
 			t.Fatalf("incomplete pattern: %+v", pat)
 		}
+	}
+}
+
+func TestHistoryTextRemainsAnomalyWithoutRawSample(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows profile fixture")
+	}
+	home := t.TempDir()
+	dir := filepath.Join(home, "AppData", "Roaming", "Microsoft", "Windows", "PowerShell", "PSReadLine")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "ConsoleHost_history.txt")
+	if err := os.WriteFile(path, []byte("powershell -enc QUJDREVGR0hJSktMTQ== -token SECRET_MARKER\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &core.Config{UserProfiles: []core.UserProfile{{Path: home, Accessible: true}}}
+	findings, err := New().Scan(t.Context(), cfg)
+	if err != nil || len(findings) == 0 {
+		t.Fatalf("findings=%+v err=%v", findings, err)
+	}
+	if findings[0].EvidenceClass != core.EvidenceAnomaly {
+		t.Fatalf("history class=%s", findings[0].EvidenceClass)
+	}
+	if sample, _ := findings[0].Details["sample"].(string); sample == "" || strings.Contains(sample, "SECRET_MARKER") {
+		t.Fatal("history sample was not redacted")
+	}
+	if err := os.WriteFile(path, []byte("Get-Process\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	findings, err = New().Scan(t.Context(), cfg)
+	if err != nil || len(findings) != 0 {
+		t.Fatalf("benign history = %+v, %v", findings, err)
 	}
 }
 
