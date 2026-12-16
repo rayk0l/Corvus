@@ -42,10 +42,13 @@ func mustSupportingPattern(expr, kind, desc string) cmdlinePattern {
 
 func mustPattern(expr, desc string, risk core.RiskLevel, mitre string) cmdlinePattern {
 	return cmdlinePattern{
-		re:          regexp.MustCompile(`(?i)` + expr),
-		description: desc,
-		risk:        risk,
-		mitre:       mitre,
+		re:            regexp.MustCompile(`(?i)` + expr),
+		description:   desc,
+		kind:          "process.command_line_pattern",
+		evidenceClass: core.EvidenceAnomaly,
+		risk:          risk,
+		confidence:    65,
+		mitre:         mitre,
 	}
 }
 
@@ -53,46 +56,46 @@ func mustPattern(expr, desc string, risk core.RiskLevel, mitre string) cmdlinePa
 // command-line signatures. LOLBins carry OS trust by nature and are analysed.
 var lolbinPatterns = map[string][]cmdlinePattern{
 	"certutil": {
-		mustPattern(`-urlcache`, "Certutil URL cache download", core.RiskHigh, "T1105"),
-		mustPattern(`-encode\b`, "Certutil encode (data obfuscation)", core.RiskMedium, "T1140"),
-		mustPattern(`-decode\b`, "Certutil decode (payload staging)", core.RiskHigh, "T1140"),
+		mustPattern(`-urlcache`, "Certutil -urlcache option", core.RiskHigh, "T1105"),
+		mustPattern(`-encode\b`, "Certutil -encode option", core.RiskMedium, "T1140"),
+		mustPattern(`-decode\b`, "Certutil -decode option", core.RiskHigh, "T1140"),
 	},
 	"mshta": {
-		mustPattern(`javascript:`, "MSHTA javascript execution", core.RiskHigh, "T1218.005"),
-		mustPattern(`vbscript:`, "MSHTA vbscript execution", core.RiskHigh, "T1218.005"),
-		mustPattern(`https?://`, "MSHTA remote HTA fetch", core.RiskHigh, "T1218.005"),
+		mustPattern(`javascript:`, "MSHTA javascript: argument", core.RiskHigh, "T1218.005"),
+		mustPattern(`vbscript:`, "MSHTA vbscript: argument", core.RiskHigh, "T1218.005"),
+		mustPattern(`https?://`, "MSHTA URL argument", core.RiskHigh, "T1218.005"),
 	},
 	"rundll32": {
-		mustPattern(`javascript:`, "Rundll32 javascript execution", core.RiskHigh, "T1218.011"),
+		mustPattern(`javascript:`, "Rundll32 javascript: argument", core.RiskHigh, "T1218.011"),
 		mustPattern(`\\temp\\|\\tmp\\|\\appdata\\|/temp/|/tmp/`,
-			"Rundll32 loading DLL from suspicious path", core.RiskHigh, "T1218.011"),
-		mustPattern(`shell32\.dll.*#\d+`, "Rundll32 shell32 ordinal call", core.RiskMedium, "T1218.011"),
+			"Rundll32 command line references a user-writable path", core.RiskHigh, "T1218.011"),
+		mustPattern(`shell32\.dll.*#\d+`, "Rundll32 shell32 ordinal argument", core.RiskMedium, "T1218.011"),
 	},
 	"regsvr32": {
-		mustPattern(`/s\s+/n\s+/u\s+/i:`, "Regsvr32 squiblydoo (scriptlet execution)", core.RiskHigh, "T1218.010"),
-		mustPattern(`scrobj\.dll`, "Regsvr32 COM scriptlet loading", core.RiskHigh, "T1218.010"),
-		mustPattern(`https?://`, "Regsvr32 remote scriptlet fetch", core.RiskHigh, "T1218.010"),
+		mustPattern(`/s\s+/n\s+/u\s+/i:`, "Regsvr32 scriptlet option sequence", core.RiskHigh, "T1218.010"),
+		mustPattern(`scrobj\.dll`, "Regsvr32 scrobj.dll reference", core.RiskHigh, "T1218.010"),
+		mustPattern(`https?://`, "Regsvr32 URL argument", core.RiskHigh, "T1218.010"),
 	},
 	"bitsadmin": {
 		mustSupportingPattern(`/transfer\b`, "process.bitsadmin_transfer", "BitsAdmin /transfer option"),
-		mustPattern(`/create\b.*(?:/addfile|/setnotifycmdline)`, "BitsAdmin job with execution", core.RiskHigh, "T1197"),
+		mustPattern(`/create\b.*(?:/addfile|/setnotifycmdline)`, "BitsAdmin job configuration options", core.RiskHigh, "T1197"),
 	},
 	"wmic": {
-		mustPattern(`process\s+call\s+create`, "WMIC remote process creation", core.RiskHigh, "T1047"),
-		mustPattern(`format\s*:\s*"?https?://`, "WMIC XSL script execution", core.RiskHigh, "T1220"),
+		mustPattern(`process\s+call\s+create`, "WMIC process call create syntax", core.RiskHigh, "T1047"),
+		mustPattern(`format\s*:\s*"?https?://`, "WMIC remote XSL URL argument", core.RiskHigh, "T1220"),
 	},
 	"powershell": {
 		mustPattern(`-enc\b|-encodedcommand\b`, "Encoded PowerShell command", core.RiskHigh, "T1059.001"),
 		mustPattern(`\bIEX\b|invoke-expression`, "Invoke-Expression (IEX)", core.RiskHigh, "T1059.001"),
 		mustSupportingPattern(`downloadstring|downloadfile|invoke-webrequest`, "process.powershell_network_method", "PowerShell network-capable method name text"),
-		mustPattern(`-w\s+hidden|-windowstyle\s+hidden`, "Hidden PowerShell window", core.RiskMedium, "T1564.003"),
+		mustPattern(`-w\s+hidden|-windowstyle\s+hidden`, "PowerShell hidden-window option", core.RiskMedium, "T1564.003"),
 		mustSupportingPattern(`-nop\b|-noprofile\b`, "process.powershell_no_profile", "PowerShell no-profile flag"),
-		mustPattern(`-e\s+[A-Za-z0-9+/=]{40,}`, "Large encoded PowerShell payload", core.RiskHigh, "T1059.001"),
+		mustPattern(`-e\s+[A-Za-z0-9+/=]{40,}`, "Long encoded PowerShell argument", core.RiskHigh, "T1059.001"),
 		mustSupportingPattern(`frombase64string`, "process.powershell_frombase64string", "PowerShell FromBase64String text"),
 	},
 	"cmd": {
 		mustPattern(`/c\s+.*(?:powershell|wscript|cscript|mshta|certutil|bitsadmin)`,
-			"CMD spawning interpreter/LOLBin", core.RiskHigh, "T1059.003"),
+			"CMD command line references interpreter/LOLBin", core.RiskHigh, "T1059.003"),
 		mustSupportingPattern(`/c\s+.*(?:echo\s.*\|)`, "process.cmd_echo_pipe", "CMD echo pipeline syntax"),
 	},
 }
@@ -263,17 +266,19 @@ func collectProcessObservation(ctx context.Context, handle processHandle, rawID 
 		rawObservationID: rawID,
 		pid:              handle.PID(),
 	}
-	if startMS, err := handle.CreateTime(ctx); err == nil && startMS > 0 {
-		start := time.UnixMilli(startMS).UTC()
-		observation.startTime = &start
-	} else {
-		observation.processMetadataUnavailable = []string{"process_identity", "process_start_time"}
-		return observation
-	}
 	if name, err := handle.Name(ctx); err == nil && name != "" {
 		observation.name = name
 	} else {
 		observation.processMetadataUnavailable = append(observation.processMetadataUnavailable, "process_name")
+	}
+	if startMS, err := handle.CreateTime(ctx); err == nil && startMS > 0 {
+		start := time.UnixMilli(startMS).UTC()
+		observation.startTime = &start
+	} else {
+		observation.processMetadataUnavailable = append(observation.processMetadataUnavailable,
+			"command_line", "executable_path", "process_identity", "process_start_time")
+		sort.Strings(observation.processMetadataUnavailable)
+		return observation
 	}
 	if cmdline, err := handle.Cmdline(ctx); err == nil {
 		observation.cmdline = cmdline
@@ -335,6 +340,7 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 
 	findings := make([]core.Finding, 0)
 	incompleteObservations := 0
+	minimumIdentityAvailable := true
 	for index, process := range processes {
 		select {
 		case <-ctx.Done():
@@ -350,6 +356,9 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 		if len(observation.processMetadataUnavailable) > 0 {
 			incompleteObservations++
 		}
+		if observation.pid <= 0 || strings.TrimSpace(observation.name) == "" {
+			minimumIdentityAvailable = false
+		}
 		for _, f := range analyseProcessObservation(observation) {
 			applySensitiveEvidencePolicy(&f, cfg.IncludeSensitive)
 			findings = append(findings, f)
@@ -359,7 +368,10 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 		return findings, err
 	}
 	if incompleteObservations > 0 {
-		return findings, fmt.Errorf("%w: process metadata unavailable for %d of %d observations", core.ErrPartialCoverage, incompleteObservations, len(processes))
+		assessmentSufficient := len(processes) > 0 && minimumIdentityAvailable &&
+			incompleteObservations*20 <= len(processes)
+		return findings, core.NewPartialCoverageError(assessmentSufficient,
+			"process metadata unavailable for %d of %d observations", incompleteObservations, len(processes))
 	}
 	return findings, nil
 }

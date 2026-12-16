@@ -9,12 +9,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 	"unicode/utf16"
 
 	"github.com/rayk0l/corvus/internal/core"
@@ -23,7 +26,18 @@ import (
 
 const moduleName = "scheduled_task_scanner"
 
-const tasksDir = `C:\Windows\System32\Tasks`
+var tasksDir = filepath.Join(defaultSystemRoot(), "System32", "Tasks")
+
+const maxTaskXMLSize = 512 * 1024
+
+func defaultSystemRoot() string {
+	if root := os.Getenv("SystemRoot"); root != "" {
+		return root
+	}
+	return `C:\Windows`
+}
+
+var errNoExecActions = errors.New("task has no Exec action")
 
 var lolbins = map[string]bool{
 	"powershell.exe": true, "pwsh.exe": true, "cmd.exe": true,
@@ -50,7 +64,7 @@ var suspiciousArgs = []argPattern{
 	ap(`\\appdata\\|\\temp\\|\\tmp\\`, "user-writable path target"),
 	ap(`javascript:|vbscript:`, "script URI"),
 	ap(`/s\s+/n\s+/u\s+/i:`, "squiblydoo"),
-	ap(`\bhidden\b|-w\s+hidden|-windowstyle\s+hidden`, "hidden window"),
+	ap(`-w\s+hidden\b|-windowstyle\s+hidden\b`, "hidden window"),
 }
 
 type execAction struct {
@@ -164,9 +178,21 @@ func replaceDecl(s string) string {
 
 // parseTaskXML parses one Task Scheduler XML file.
 func parseTaskXML(path string) (*parsedTask, error) {
-	data, err := os.ReadFile(path)
-	if err != nil || len(data) > 512*1024 {
-		return nil, fmt.Errorf("unreadable")
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxTaskXMLSize+1))
+	if err != nil {
+		return nil, err
+	}
+	return parseTaskData(path, data)
+}
+
+func parseTaskData(path string, data []byte) (*parsedTask, error) {
+	if len(data) > maxTaskXMLSize {
+		return nil, fmt.Errorf("task XML exceeds 512 KiB")
 	}
 	data = normalizeEncoding(data)
 	var t taskXML
@@ -188,9 +214,65 @@ func parseTaskXML(path string) (*parsedTask, error) {
 		})
 	}
 	if len(pt.actions) == 0 {
-		return nil, fmt.Errorf("no exec actions")
+		return nil, errNoExecActions
 	}
 	return pt, nil
+}
+
+// queryTaskDefinition asks the local Task Scheduler service for a task's XML
+// when its backing file cannot be opened directly. No remote system or task
+// mutation option is passed to schtasks.exe.
+func queryTaskDefinition(ctx context.Context, path string) ([]byte, error) {
+	rel, err := filepath.Rel(tasksDir, path)
+	if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) ||
+		strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, fmt.Errorf("task path outside task root")
+	}
+	taskName := `\` + strings.ReplaceAll(rel, string(filepath.Separator), `\`)
+	queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(queryCtx, filepath.Join(defaultSystemRoot(), "System32", "schtasks.exe"),
+		"/Query", "/TN", taskName, "/XML")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	data, readErr := io.ReadAll(io.LimitReader(stdout, maxTaskXMLSize+1))
+	if readErr != nil || len(data) > maxTaskXMLSize {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		if readErr != nil {
+			return nil, fmt.Errorf("read Task Scheduler XML: %w", readErr)
+		}
+		return nil, fmt.Errorf("Task Scheduler XML exceeds 512 KiB")
+	}
+	if err := cmd.Wait(); err != nil {
+		if queryCtx.Err() != nil {
+			return nil, queryCtx.Err()
+		}
+		return nil, fmt.Errorf("Task Scheduler XML query: %w", err)
+	}
+	return data, nil
+}
+
+func parseTaskWithFallback(ctx context.Context, path string,
+	read func(string) (*parsedTask, error), query func(context.Context, string) ([]byte, error)) (*parsedTask, error) {
+	task, err := read(path)
+	if !errors.Is(err, os.ErrPermission) {
+		return task, err
+	}
+	data, queryErr := query(ctx, path)
+	if queryErr != nil {
+		return nil, errors.Join(err, queryErr)
+	}
+	task, queryErr = parseTaskData(path, data)
+	if queryErr != nil {
+		return nil, errors.Join(err, queryErr)
+	}
+	return task, nil
 }
 
 // binKey normalises a command to a LOLBin lookup key.
@@ -214,8 +296,16 @@ func trustedBinary(command string) bool {
 	return wintrust.CheckFileSignature(clean).Trusted
 }
 
+func systemPowerShellCommand(command string) bool {
+	command = strings.ToLower(strings.TrimSpace(strings.Trim(strings.TrimSpace(command), `"'`)))
+	suffix := `\system32\windowspowershell\v1.0\powershell.exe`
+	return command == `%windir%`+suffix || command == `%systemroot%`+suffix ||
+		command == strings.ToLower(filepath.Join(defaultSystemRoot(), "System32", "WindowsPowerShell", "v1.0", "powershell.exe"))
+}
+
 // analyse applies the legacy decision table to one task.
-func analyse(t *parsedTask) []core.Finding {
+func analyse(t *parsedTask, sensitive ...bool) []core.Finding {
+	includeSensitive := len(sensitive) > 0 && sensitive[0]
 	var out []core.Finding
 
 	for _, act := range t.actions {
@@ -238,7 +328,16 @@ func analyse(t *parsedTask) []core.Finding {
 
 		risk := core.RiskLevel(0)
 		title := ""
+		class := core.EvidenceAnomaly
+		confidence := 70
 		switch {
+		case t.windows && isLolbin && len(matched) == 1 && matched[0] == "hidden window" && systemPowerShellCommand(act.Command):
+			// Windows system tasks can launch PowerShell with a hidden window.
+			// That argument alone does not justify a suspicious-task alarm.
+			risk = core.RiskInfo
+			class = core.EvidenceContext
+			confidence = 40
+			title = fmt.Sprintf("Windows scheduled task uses a hidden PowerShell window: %s", t.name)
 		case isLolbin && len(matched) > 0:
 			risk = core.RiskHigh
 			title = fmt.Sprintf("Suspicious scheduled task: %s (%s)",
@@ -260,22 +359,23 @@ func analyse(t *parsedTask) []core.Finding {
 		}
 
 		f := core.NewFinding(moduleName, risk, title,
-			fmt.Sprintf("Task runs %s %s (author: %s).",
-				act.Command, truncate(act.Arguments, 120), authorOrUnknown(t)))
+			fmt.Sprintf("Task XML references executable %s (author: %s).",
+				act.Command, authorOrUnknown(t)))
 		f.Kind = "persistence.scheduled_task"
-		f.Confidence = 70
+		f.EvidenceClass = class
+		f.Confidence = confidence
 		f.Details = map[string]any{
 			"task_name": t.name, "task_path": t.path,
-			"command":   truncate(act.Command, 300),
-			"arguments": truncate(act.Arguments, 600),
-			"hidden":    t.hidden, "elevated": t.elevated,
+			"command": truncate(act.Command, 300),
+			"hidden":  t.hidden, "elevated": t.elevated,
 			"matched_patterns": matched,
 			"author":           t.author,
 		}
+		if includeSensitive {
+			f.Details["arguments"] = truncate(act.Arguments, 600)
+		}
 		f.MitreID = "T1053.005"
-		f.Remediation = fmt.Sprintf(
-			`Review and delete task '%s' if unauthorized: schtasks /delete /tn "%s" /f`,
-			t.name, t.name)
+		f.Remediation = "Preserve the task XML and related executable, then verify the author, trigger, command provenance, and administrator intent."
 		out = append(out, f)
 	}
 	return out
@@ -323,26 +423,70 @@ func (s *Scanner) Heavy() bool  { return false }
 func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, error) {
 	findings := make([]core.Finding, 0)
 	count := 0
+	sourcesRead := 0
+	fallbackAttempted := 0
+	fallbackRecovered := 0
+	var failures []error
+	query := func(ctx context.Context, path string) ([]byte, error) {
+		fallbackAttempted++
+		return queryTaskDefinition(ctx, path)
+	}
 	err := filepath.Walk(tasksDir, func(p string, info os.FileInfo, err error) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
 		}
-		if err != nil || info.IsDir() {
+		if err != nil {
+			failures = append(failures, err)
 			return nil
 		}
-		t, err := parseTaskXML(p)
-		if err != nil {
-			return nil // unreadable/broken XML — skip silently
+		if info == nil || info.IsDir() {
+			return nil
 		}
+		beforeFallback := fallbackAttempted
+		t, err := parseTaskWithFallback(ctx, p, parseTaskXML, query)
+		if fallbackAttempted > beforeFallback && (err == nil || errors.Is(err, errNoExecActions)) {
+			fallbackRecovered++
+		}
+		if err != nil {
+			if errors.Is(err, errNoExecActions) {
+				sourcesRead++
+			} else {
+				failures = append(failures, fmt.Errorf("task %s: %w", p, err))
+			}
+			return nil
+		}
+		sourcesRead++
 		count++
-		findings = append(findings, analyse(t)...)
+		findings = append(findings, analyse(t, cfg.IncludeSensitive)...)
 		return nil
 	})
 	if err != nil {
 		return findings, fmt.Errorf("enumerate scheduled tasks: %w", err)
 	}
-	fmt.Printf("  [i] Parsed %d task(s)\n", count)
+	fmt.Printf("  [i] Parsed %d task(s); Task Scheduler XML fallback recovered %d/%d\n",
+		count, fallbackRecovered, fallbackAttempted)
+	if err := taskCoverageError(failures, sourcesRead); err != nil {
+		return findings, fmt.Errorf("%w; Task Scheduler XML fallback recovered %d/%d",
+			err, fallbackRecovered, fallbackAttempted)
+	}
 	return findings, nil
+}
+
+func taskCoverageError(failures []error, sourcesRead int) error {
+	if len(failures) == 0 {
+		if sourcesRead == 0 {
+			return errors.New("no scheduled task definitions were read")
+		}
+		return nil
+	}
+	const maxExamples = 3
+	examples := errors.Join(failures[:min(len(failures), maxExamples)]...)
+	if sourcesRead > 0 {
+		return core.NewPartialCoverageError(false,
+			"%d scheduled task definitions unavailable after %d successful reads; examples: %v",
+			len(failures), sourcesRead, examples)
+	}
+	return fmt.Errorf("%d scheduled task definitions unavailable; examples: %w", len(failures), examples)
 }

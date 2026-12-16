@@ -7,7 +7,9 @@ package service
 
 import (
 	"context"
+	"encoding/csv"
 	"fmt"
+	"io"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -31,56 +33,18 @@ var suspiciousCmdPatterns = []struct {
 }{
 	{regexp.MustCompile(`(?i)-enc\s+[A-Za-z0-9+/=]{10,}`), "Encoded PowerShell command"},
 	{regexp.MustCompile(`(?i)frombase64string`), "Base64 decoding"},
-	{regexp.MustCompile(`(?i)\bIEX\b.*\bdownload`), "IEX with download"},
-	{regexp.MustCompile(`(?i)downloadstring`), "DownloadString"},
+	{regexp.MustCompile(`(?i)\bIEX\b.*\bdownload`), "IEX and retrieval syntax"},
+	{regexp.MustCompile(`(?i)downloadstring`), "DownloadString reference"},
 	{regexp.MustCompile(`(?i)bitsadmin\s+/transfer`), "BitsAdmin transfer"},
-	{regexp.MustCompile(`(?i)certutil\s+-urlcache`), "Certutil URL download"},
-	{regexp.MustCompile(`(?i)mshta\s+http`), "MSHTA remote execution"},
+	{regexp.MustCompile(`(?i)certutil\s+-urlcache`), "Certutil -urlcache syntax"},
+	{regexp.MustCompile(`(?i)mshta\s+http`), "MSHTA URL argument"},
 	{regexp.MustCompile(`(?i)regsvr32\s+/s\s+/n\s+/u`), "Regsvr32 bypass"},
-}
-
-var knownSafeNames = []string{
-	"windows update", "windows defender", "windows search", "windows audio",
-	"windows time", "windows event log", "windows firewall", "windows installer",
-	"print spooler", "dns client", "dhcp client", "network connections",
-	"task scheduler", "security center", "server", "workstation",
-	"remote desktop", "remote procedure call", "plug and play",
-	"cryptographic services", "background intelligent transfer",
-	"application information", "com+ event system", "system events broker",
-	"diagnostic", "superfetch", "sysmain", "wmi performance adapter",
-	"defender", "antivirus", "mdcoresvc", "defender core", "security health",
-	"mcafee", "norton", "symantec", "kaspersky", "sophos", "trend micro",
-	"eset", "avast", "avg", "malwarebytes", "crowdstrike", "carbon black",
-	"sentinelone", "cylance", "cortex", "falcon", "tamper protection",
-}
-
-func safePath(p string) bool {
-	l := strings.ToLower(p)
-	for _, pre := range []string{
-		"c:\\windows\\", "c:\\program files\\", "c:\\program files (x86)\\",
-		"c:\\programdata\\microsoft\\", "c:\\programdata\\packages\\",
-	} {
-		if strings.HasPrefix(l, pre) {
-			return true
-		}
-	}
-	return false
 }
 
 func userWritable(p string) bool {
 	l := strings.ToLower(p)
 	for _, frag := range []string{"\\appdata\\", "\\temp\\", "\\tmp\\", "\\users\\"} {
 		if strings.Contains(l, frag) {
-			return true
-		}
-	}
-	return false
-}
-
-func authorSafe(display string) bool {
-	d := strings.ToLower(display)
-	for _, s := range knownSafeNames {
-		if strings.Contains(d, s) {
 			return true
 		}
 	}
@@ -111,42 +75,49 @@ type svcRow struct {
 
 // listServices parses `sc query type= service state= all` output via WMIC
 // replacement PowerShell for structured fields.
-func listServices(ctx context.Context) []svcRow {
+var queryWindowsServices = func(ctx context.Context) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-Command",
 		`Get-CimInstance Win32_Service | Select-Object Name,DisplayName,PathName,StartMode,State | ConvertTo-Csv -NoTypeInformation`)
-	out, err := cmd.Output()
-	if err != nil {
-		return nil
-	}
-	rows := strings.Split(strings.TrimSpace(string(out)), "\n")
-	var services []svcRow
-	parseCSVLine := func(line string) []string {
-		return strings.Split(strings.TrimRight(line, "\r"), `","`)
-	}
-	for i, line := range rows {
-		line = strings.TrimSpace(line)
-		if line == "" || i == 0 {
-			continue
-		}
-		line = strings.TrimPrefix(line, `"`)
-		f := parseCSVLine(line)
-		if len(f) >= 5 {
-			services = append(services, svcRow{
-				Name: trimQuotes(f[0]), DisplayName: trimQuotes(f[1]),
-				PathName: trimQuotes(f[2]), StartMode: trimQuotes(f[3]),
-				State: trimQuotes(f[4]),
-			})
-		} else if len(f) > 2 {
-			services = append(services, svcRow{Name: trimQuotes(f[0]),
-				DisplayName: trimQuotes(f[0]), PathName: trimQuotes(f[len(f)-4])})
-		}
-	}
-	return services
+	return cmd.Output()
 }
 
-func trimQuotes(s string) string {
-	s = strings.TrimSuffix(strings.TrimPrefix(s, `"`), `"`)
-	return s
+func listServices(ctx context.Context) ([]svcRow, int, error) {
+	out, err := queryWindowsServices(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	services, failures := parseServicesCSV(string(out))
+	return services, failures, nil
+}
+
+func parseServicesCSV(output string) ([]svcRow, int) {
+	r := csv.NewReader(strings.NewReader(strings.TrimPrefix(output, "\ufeff")))
+	r.FieldsPerRecord = -1
+	var services []svcRow
+	parseFailures := 0
+	for {
+		fields, err := r.Read()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			parseFailures++
+			continue
+		}
+		if len(fields) < 5 {
+			parseFailures++
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(fields[0]), "Name") {
+			continue
+		}
+		services = append(services, svcRow{
+			Name: strings.TrimSpace(fields[0]), DisplayName: strings.TrimSpace(fields[1]),
+			PathName: strings.TrimSpace(fields[2]), StartMode: strings.TrimSpace(fields[3]),
+			State: strings.TrimSpace(fields[4]),
+		})
+	}
+	return services, parseFailures
 }
 
 func truncate(s string, n int) string {
@@ -157,7 +128,13 @@ func truncate(s string, n int) string {
 }
 
 func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, error) {
-	services := listServices(ctx)
+	services, parseFailures, err := listServices(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("enumerate Windows services: %w", err)
+	}
+	if len(services) == 0 && parseFailures == 0 {
+		return nil, fmt.Errorf("enumerate Windows services: query returned no service records")
+	}
 	fmt.Printf("  [i] %d services enumerated\n", len(services))
 	findings := make([]core.Finding, 0)
 
@@ -171,7 +148,7 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 		if display == "" {
 			display = svc.Name
 		}
-		if svc.PathName == "" || authorSafe(display) || safePath(extractBinaryPath(svc.PathName)) {
+		if svc.PathName == "" {
 			continue
 		}
 		// ---- Check 1: suspicious command patterns ----
@@ -181,14 +158,17 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 					fmt.Sprintf("Suspicious service command: %s", display),
 					fmt.Sprintf("Service command matches '%s'.", p.desc))
 				f.Confidence = 80
+				f.EvidenceClass = core.EvidenceAnomaly
 				f.Details = map[string]any{
 					"service": svc.Name, "display": display,
-					"path": truncate(svc.PathName, 500), "pattern": p.desc,
+					"binary_path": truncate(extractBinaryPath(svc.PathName), 300), "pattern": p.desc,
 					"state": svc.State, "start_mode": svc.StartMode,
 				}
+				if cfg.IncludeSensitive {
+					f.Details["command_line"] = truncate(svc.PathName, 500)
+				}
 				f.MitreID = "T1543.003"
-				f.Remediation = fmt.Sprintf("Stop/delete if unauthorized: sc stop %s; sc delete %s",
-					svc.Name, svc.Name)
+				f.Remediation = "Preserve the service configuration and binary, then verify authorization, provenance, and independent execution evidence."
 				findings = append(findings, f)
 				break
 			}
@@ -212,13 +192,17 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 			fmt.Sprintf("Binary at %s is outside standard install dirs (%s).",
 				truncate(bin, 200), map[bool]string{true: "signed", false: "UNSIGNED"}[sig.Signed]))
 		f.Confidence = 65
+		f.EvidenceClass = core.EvidenceAnomaly
 		f.Details = map[string]any{
 			"service": svc.Name, "path": truncate(bin, 300),
 			"signed": sig.Signed, "state": svc.State,
 		}
 		f.MitreID = "T1543.003"
-		f.Remediation = fmt.Sprintf("Verify the service; delete via sc delete %s if rogue.", svc.Name)
+		f.Remediation = "Preserve the service configuration and binary, then verify the signer, installation source, and administrator intent."
 		findings = append(findings, f)
+	}
+	if parseFailures > 0 {
+		return findings, core.NewPartialCoverageError(false, "%d malformed or truncated service record(s)", parseFailures)
 	}
 	return findings, nil
 }

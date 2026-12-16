@@ -3,8 +3,11 @@
 package schedtask
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/rayk0l/corvus/internal/core"
@@ -56,6 +59,105 @@ func TestParseAndAnalyseEvilTask(t *testing.T) {
 	}
 	if top.Details["hidden"] != true || top.Details["elevated"] != true {
 		t.Error("details missing flags")
+	}
+	if top.EvidenceClass != core.EvidenceAnomaly {
+		t.Fatalf("task configuration class=%s", top.EvidenceClass)
+	}
+	if _, exposed := top.Details["arguments"]; exposed {
+		t.Fatal("default finding exposed task arguments")
+	}
+	if opted := analyse(task, true); len(opted) == 0 || opted[0].Details["arguments"] == nil {
+		t.Fatal("sensitive evidence opt-in omitted task arguments")
+	}
+	if remediation := strings.ToLower(top.Remediation); strings.Contains(remediation, "delete") || strings.Contains(remediation, "schtasks /delete") {
+		t.Fatalf("anomaly remediation is destructive: %s", top.Remediation)
+	}
+}
+
+func TestWindowsHiddenPowerShellTaskRemainsContext(t *testing.T) {
+	task := &parsedTask{name: "UninstallSMB1ClientTask", windows: true, elevated: true,
+		actions: []execAction{{Command: `%windir%\system32\WindowsPowerShell\v1.0\powershell.exe`,
+			Arguments: `-NoProfile -WindowStyle Hidden -Command "Write-Output test"`}}}
+	findings := analyse(task)
+	if len(findings) != 1 || findings[0].EvidenceClass != core.EvidenceContext || findings[0].Risk != core.RiskInfo {
+		t.Fatalf("Windows hidden-window task = %+v, want INFO/CONTEXT", findings)
+	}
+	if _, exposed := findings[0].Details["arguments"]; exposed {
+		t.Fatal("default finding exposed task arguments")
+	}
+}
+
+func TestWindowsTaskWithEncodedPowerShellStillAlerts(t *testing.T) {
+	task := &parsedTask{name: "UninstallSMB1ClientTask", windows: true, elevated: true,
+		actions: []execAction{{Command: `%windir%\system32\WindowsPowerShell\v1.0\powershell.exe`,
+			Arguments: `-WindowStyle Hidden -EncodedCommand SGVsbG8=`}}}
+	findings := analyse(task)
+	if len(findings) != 1 || findings[0].EvidenceClass != core.EvidenceAnomaly || findings[0].Risk != core.RiskHigh {
+		t.Fatalf("encoded Windows task was weakened: %+v", findings)
+	}
+	lookalike := &parsedTask{name: "UninstallSMB1ClientTask", windows: true,
+		actions: []execAction{{Command: `C:\Users\Public\powershell.exe`, Arguments: `-WindowStyle Hidden`}}}
+	findings = analyse(lookalike)
+	if len(findings) != 1 || findings[0].EvidenceClass != core.EvidenceAnomaly {
+		t.Fatalf("user-writable lookalike was weakened: %+v", findings)
+	}
+}
+
+func TestTaskXMLReadLimit(t *testing.T) {
+	path := writeTemp(t, "large-task", strings.Repeat("x", 512*1024+1))
+	if _, err := parseTaskXML(path); err == nil {
+		t.Fatal("oversized task XML accepted")
+	}
+}
+
+func TestTaskSchedulerFallbackOnlyForAccessDenied(t *testing.T) {
+	path := filepath.Join(tasksDir, "ExampleTask")
+	queries := 0
+	query := func(context.Context, string) ([]byte, error) {
+		queries++
+		return []byte(sampleTask), nil
+	}
+	task, err := parseTaskWithFallback(context.Background(), path,
+		func(string) (*parsedTask, error) { return nil, os.ErrPermission }, query)
+	if err != nil || task == nil || len(task.actions) != 1 || queries != 1 {
+		t.Fatalf("access-denied fallback task=%+v err=%v queries=%d", task, err, queries)
+	}
+	_, err = parseTaskWithFallback(context.Background(), path,
+		func(string) (*parsedTask, error) { return nil, os.ErrNotExist }, query)
+	if !errors.Is(err, os.ErrNotExist) || queries != 1 {
+		t.Fatalf("missing task should not query Scheduler: err=%v queries=%d", err, queries)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = parseTaskWithFallback(ctx, path,
+		func(string) (*parsedTask, error) { return nil, os.ErrPermission },
+		func(ctx context.Context, _ string) ([]byte, error) { return nil, ctx.Err() })
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("fallback cancellation lost: %v", err)
+	}
+}
+
+func TestTaskCoverageKeepsSuccessfulReadsAndGapsDistinct(t *testing.T) {
+	failures := []error{os.ErrPermission}
+	if err := taskCoverageError(nil, 2); err != nil {
+		t.Fatalf("complete task reads: %v", err)
+	}
+	if err := taskCoverageError(nil, 0); err == nil {
+		t.Fatal("empty scheduled-task source was reported complete")
+	}
+	if err := taskCoverageError(failures, 2); !errors.Is(err, core.ErrPartialCoverage) {
+		t.Fatalf("successful task reads plus denial should be partial: %v", err)
+	}
+	longFailures := []error{errors.New("first"), errors.New("second"), errors.New("third"), errors.New("fourth")}
+	if err := taskCoverageError(longFailures, 2); !strings.Contains(err.Error(), "4 scheduled task definitions") ||
+		strings.Contains(err.Error(), "fourth") {
+		t.Fatalf("task coverage error was not bounded: %v", err)
+	}
+	if err := taskCoverageError(failures, 0); errors.Is(err, core.ErrPartialCoverage) || !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("no task definition read should fail: %v", err)
+	}
+	if _, err := queryTaskDefinition(context.Background(), filepath.Join(t.TempDir(), "outside")); err == nil {
+		t.Fatal("task query accepted a path outside the task root")
 	}
 }
 
