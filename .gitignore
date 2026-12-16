@@ -25,6 +25,9 @@ coverage*.txt
 report*.json
 corvus_report_*.json
 
+# Customer evidence and field reports (keep outside the repository)
+/Corvus_reports
+
 # Secrets and local signing material
 *.key
 *.pem
