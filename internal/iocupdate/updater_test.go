@@ -1,6 +1,7 @@
 package iocupdate
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -154,5 +155,55 @@ func TestUpdateAllRecordsFailuresAndContinues(t *testing.T) {
 	}
 	if ips == nil || ips.After != 1 {
 		t.Errorf("successful feed must still be written: %+v", ips)
+	}
+}
+
+func TestUpdateRemovesContaminatedSharedContentHost(t *testing.T) {
+	t.Setenv(envThreatFoxKey, "")
+	t.Setenv(envPulsediveKey, "")
+	dir := t.TempDir()
+	tp := filepath.Join(dir, "tp")
+	if err := os.MkdirAll(tp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	domainsPath := filepath.Join(tp, "bad_domains.txt")
+	if err := os.WriteFile(domainsPath, []byte("raw.githubusercontent.com\nmanual.example\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	responses := map[string]string{}
+	for _, feed := range textFeeds {
+		responses[feed.URL] = "9.9.9.9\n"
+	}
+	for _, feed := range jsonFeeds {
+		responses[feed.URL] = kevSample
+	}
+	updateAllWith(dir, fakeFetcher(responses))
+
+	out := readFileMust(t, domainsPath)
+	if strings.Contains(out, "raw.githubusercontent.com") {
+		t.Fatalf("contaminated shared host survived IOC update:\n%s", out)
+	}
+	if !strings.Contains(out, "manual.example") {
+		t.Fatalf("unrelated manual domain was removed:\n%s", out)
+	}
+}
+
+func TestUpdateSanitizesContaminatedHostWhenAllFeedsFail(t *testing.T) {
+	t.Setenv(envThreatFoxKey, "")
+	t.Setenv(envPulsediveKey, "")
+	dir := t.TempDir()
+	tp := filepath.Join(dir, "tp")
+	if err := os.MkdirAll(tp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	domainsPath := filepath.Join(tp, "bad_domains.txt")
+	if err := os.WriteFile(domainsPath, []byte("raw.githubusercontent.com\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	updateAllWith(dir, func(string) ([]byte, error) { return nil, fmt.Errorf("offline") })
+	if out := readFileMust(t, domainsPath); strings.Contains(out, "raw.githubusercontent.com") {
+		t.Fatalf("contaminated shared host survived failed update:\n%s", out)
 	}
 }

@@ -9,7 +9,6 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
-	"net/url"
 	"regexp"
 	"strings"
 )
@@ -25,28 +24,6 @@ func parsePlainLines(raw string) map[string]bool {
 			continue
 		}
 		out[strings.ToLower(line)] = true
-	}
-	return out
-}
-
-// parseURLhausDomains extracts unique hostnames from URL lines,
-// stripping ports and skipping raw IPv4 addresses.
-func parseURLhausDomains(raw string) map[string]bool {
-	out := map[string]bool{}
-	for _, line := range strings.Split(raw, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		u, err := url.Parse(line)
-		if err != nil || u.Hostname() == "" {
-			continue
-		}
-		host := strings.ToLower(strings.Trim(u.Hostname(), "."))
-		if host == "" || ipv4Re.MatchString(host) {
-			continue
-		}
-		out[host] = true
 	}
 	return out
 }

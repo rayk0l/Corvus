@@ -55,8 +55,6 @@ var textFeeds = []textFeed{
 	{"CINSscore Bad IPs", cinsscoreU, "bad_ips.txt", "Malicious IPs", parsePlainLines},
 	{"DigitalSide Latest IPs", dsideIPsU, "bad_ips.txt", "Malicious IPs", parsePlainLines},
 	// ---- bad_domains.txt ----
-	{"URLhaus", urlhausURL, "bad_domains.txt", "Malicious Domains", parseURLhausDomains},
-	{"OpenPhish", openphishU, "bad_domains.txt", "Malicious Domains", parseURLhausDomains},
 	{"ThreatFox Domains", tfoxHostU, "bad_domains.txt", "Malicious Domains", parseHostfile},
 	{"Phishing Army", phishArmyU, "bad_domains.txt", "Malicious Domains", parsePlainLines},
 	{"DigitalSide Domains", dsideDomU, "bad_domains.txt", "Malicious Domains", parsePlainLines},

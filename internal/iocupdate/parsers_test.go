@@ -32,13 +32,11 @@ func TestParsePlainLinesLowercases(t *testing.T) {
 	}
 }
 
-func TestParseURLhausDomains(t *testing.T) {
-	raw := "# h\nhttp://evil.com:8080/path?a=1\nhttps://192.168.1.1/x\n" +
-		"http://shop.evil.com.\nnot a url\n"
-	got := parseURLhausDomains(raw)
-	want := map[string]bool{"evil.com": true, "shop.evil.com": true}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("got %v, want %v (raw IP and garbage must be skipped)", got, want)
+func TestURLLevelFeedsDoNotTargetDomainIOCSet(t *testing.T) {
+	for _, feed := range textFeeds {
+		if feed.Target == "bad_domains.txt" && (feed.Name == "URLhaus" || feed.Name == "OpenPhish") {
+			t.Errorf("URL-level feed %q must retain path precision rather than populate domains", feed.Name)
+		}
 	}
 }
 

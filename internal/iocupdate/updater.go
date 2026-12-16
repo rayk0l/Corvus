@@ -42,6 +42,26 @@ type summary struct {
 	YARA    yaraSummary
 }
 
+var rejectedIOCEntries = map[string]map[string]bool{
+	"bad_domains.txt": {
+		"raw.githubusercontent.com": true,
+	},
+}
+
+func sanitizeIOCEntries(target string, entries map[string]bool) map[string]bool {
+	rejected := rejectedIOCEntries[target]
+	if len(rejected) == 0 {
+		return entries
+	}
+	clean := make(map[string]bool, len(entries))
+	for entry := range entries {
+		if !rejected[strings.ToLower(strings.TrimSpace(entry))] {
+			clean[entry] = true
+		}
+	}
+	return clean
+}
+
 func tpPath(sigpack, name string) string {
 	return filepath.Join(sigpack, "tp", filepath.FromSlash(name))
 }
@@ -62,7 +82,9 @@ func updateAllWith(sigpackDir string, fetch fetchFunc) summary {
 	for _, target := range order {
 		feeds := groups[target]
 		path := tpPath(sigpackDir, target)
-		existing := readExistingEntries(path)
+		rawExisting := readExistingEntries(path)
+		existing := sanitizeIOCEntries(target, rawExisting)
+		sanitizedExisting := len(existing) != len(rawExisting)
 		before := len(existing)
 		manual := readManualComments(path)
 
@@ -78,7 +100,7 @@ func updateAllWith(sigpackDir string, fetch fetchFunc) summary {
 					failResult{target, f.Name, "network error or timeout"})
 				continue
 			}
-			entries := f.Parse(string(raw))
+			entries := sanitizeIOCEntries(target, f.Parse(string(raw)))
 			if len(entries) == 0 {
 				fmt.Printf("  [!] %s: empty feed (0 entries parsed)\n", f.Name)
 				sum.Failed = append(sum.Failed,
@@ -90,7 +112,7 @@ func updateAllWith(sigpackDir string, fetch fetchFunc) summary {
 			okSources = append(okSources, f.Name)
 		}
 
-		if len(accumulated) == 0 && before == 0 {
+		if len(accumulated) == 0 && before == 0 && !sanitizedExisting {
 			continue
 		}
 		merged := union(existing, accumulated)
@@ -206,12 +228,12 @@ func runAPIFeeds(sigpackDir string, fetch fetchFunc, sum *summary) {
 		}
 		fmt.Printf("  [i] %s: %d entries fetched\n", g.feed.Name, total)
 		for _, target := range g.feed.Targets {
-			entries := sets[target]
+			entries := sanitizeIOCEntries(target, sets[target])
 			if len(entries) == 0 {
 				continue
 			}
 			path := tpPath(sigpackDir, target)
-			existing := readExistingEntries(path) // may already contain text-group output from this run
+			existing := sanitizeIOCEntries(target, readExistingEntries(path)) // may already contain text-group output from this run
 			before := len(existing)
 			manual := readManualComments(path)
 			merged := union(existing, entries)
