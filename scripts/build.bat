@@ -3,20 +3,13 @@ REM ============================================
 REM  Corvus build script
 REM
 REM  scripts\build.bat            -> plain build (no YARA, no cgo)
-REM  scripts\build.bat yara       -> full build with YARA engine
-REM  scripts\build.bat package    -> yara build + THOR-style release zip
-REM                          (dist\corvus\: exe + sigpack + README + LICENSE,
-REM                           zipped as dist\corvus_win64_YYYYMMDD.zip)
-REM  scripts\build.bat package-all-> full matrix: win64 (YARA) + linux_amd64 +
-REM                          darwin_arm64 + darwin_amd64, one zip per OS
-REM                          (dist\corvus_<os>_<arch>_YYYYMMDD.zip)
+REM  scripts\build.bat yara       -> build with process-isolated YARA support
+REM  scripts\build.bat package    -> gated Windows pilot packaging
+REM  scripts\build.bat package-all-> outside Windows pilot scope
 REM
-REM  YARA prerequisites (one-time):
-REM    - MSYS2 with ucrt64 gcc + protobuf-c + pkgconf
-REM    - libyara built --without-crypto, installed at C:\devlibs\yara
-REM      (see proje.md v3 notes for the exact commands)
-REM    NOTE: yara build MUST use MSYS2 ucrt64 gcc; ambient PATH may resolve
-REM    to another (WinLibs) toolchain -> :yara pins ucrt64 first on purpose.
+REM  YARA prerequisite: official yara.exe built by setup-yara-toolchain.ps1.
+REM  The executable hash is pinned into corvus.exe. Runtime resolution prefers
+REM  an adjacent yara.exe and falls back to PATH; both must match that hash.
 REM ============================================
 setlocal
 
@@ -31,8 +24,8 @@ set "CORVUS_LDFLAGS=-s -w -X main.version=%CORVUS_VERSION% -X main.buildCommit=%
 if not "%CORVUS_SIGPACK_PUBLIC_KEY%"=="" set "CORVUS_LDFLAGS=%CORVUS_LDFLAGS% -X main.sigpackPublicKey=%CORVUS_SIGPACK_PUBLIC_KEY% -X main.requireSignedSigpack=true"
 
 if /i "%1"=="yara" goto :yara
-if /i "%1"=="package" goto :package
-if /i "%1"=="package-all" goto :package_all
+if /i "%1"=="package" goto :package_pilot
+if /i "%1"=="package-all" goto :packaging_blocked
 
 echo [*] Building Corvus (no YARA)...
 "%GO%" build -trimpath -ldflags "%CORVUS_LDFLAGS%" -o corvus.exe ./cmd/corvus
@@ -41,6 +34,14 @@ goto :done
 :yara
 call :yara_build
 goto :done
+
+:packaging_blocked
+echo [!] Multi-platform packaging is outside the Windows pilot scope.
+exit /b 1
+
+:package_pilot
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows-pilot.ps1
+exit /b %ERRORLEVEL%
 
 :package
 call :verify_release_pack
@@ -146,11 +147,20 @@ if exist "%ZIP%" ( echo [+] Package OK: %ZIP% ) else ( echo [!] Zip FAILED for %
 exit /b 0
 
 :yara_build
-echo [*] Building Corvus with YARA engine...
-set PATH=C:\msys64\ucrt64\bin;%PATH%
-set CGO_ENABLED=1
-set PKG_CONFIG_PATH=C:\devlibs\yara\lib\pkgconfig
-"%GO%" build -trimpath -ldflags "%CORVUS_LDFLAGS%" -tags yara -o corvus.exe ./cmd/corvus
+echo [*] Building Corvus with process-isolated YARA support...
+if "%CORVUS_YARA_EXE%"=="" set "CORVUS_YARA_EXE=C:\devlibs\yara\bin\yara.exe"
+if not exist "%CORVUS_YARA_EXE%" (
+  echo [!] YARA sidecar not found: %CORVUS_YARA_EXE%
+  exit /b 1
+)
+if "%CORVUS_YARA_SHA256%"=="" for /f %%i in ('powershell -NoProfile -Command "(Get-FileHash -Algorithm SHA256 -LiteralPath '%CORVUS_YARA_EXE%').Hash.ToLowerInvariant()"') do set "CORVUS_YARA_SHA256=%%i"
+if "%CORVUS_YARA_SHA256%"=="" (
+  echo [!] Could not calculate YARA sidecar SHA-256
+  exit /b 1
+)
+set CGO_ENABLED=0
+set "YARA_LDFLAGS=%CORVUS_LDFLAGS% -X main.yaraExecutableSHA256=%CORVUS_YARA_SHA256%"
+"%GO%" build -trimpath -ldflags "%YARA_LDFLAGS%" -tags yara -o corvus.exe ./cmd/corvus
 goto :eof
 
 :verify_release_pack

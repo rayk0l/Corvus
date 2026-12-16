@@ -1,11 +1,12 @@
 <#
 .SYNOPSIS
-    One-time YARA toolchain setup for Corvus builds (scripts\build.bat yara/package).
+    One-time YARA toolchain setup for Corvus development builds (scripts\build.bat yara).
 
 .DESCRIPTION
-    Installs MSYS2 + UCRT64 toolchain and builds libyara statically:
+    Installs MSYS2 + UCRT64 toolchain and builds the official YARA CLI and
+    libyara statically:
         libyara <version> --disable-shared --enable-static --without-crypto
-        -> C:\devlibs\yara  (referenced by scripts\build.bat :yara_build)
+        -> C:\devlibs\yara  (yara.exe is hash-pinned by scripts\build.bat)
 
     Idempotent: every step skips work already done. Re-run freely.
     Rebuild libyara with: .\scripts\setup-yara-toolchain.ps1 -Force
@@ -105,6 +106,7 @@ Ok "libyara built and installed"
 # --- 5. Verification ----------------------------------------------------------
 Step "Verifying installation ..."
 foreach ($f in @(
+    (Join-Path $InstallRoot "bin\yara.exe"),
     (Join-Path $InstallRoot "lib\pkgconfig\yara.pc"),
     (Join-Path $InstallRoot "lib\libyara.a"),
     (Join-Path $InstallRoot "include\yara.h"))) {
@@ -118,4 +120,4 @@ if ("$ver".Trim() -ne $YaraVersion) { Fail "pkg-config reports '$ver', expected 
 
 Ok "libyara.a static, yara.pc OK, version $ver"
 Write-Host ""
-Write-Host "=== Done. Next: scripts\build.bat package  (or scripts\build.bat yara) ==="
+Write-Host "=== Done. Next: scripts\build.bat yara (release packaging requires separately approved sidecar provenance and licensing) ==="
