@@ -33,24 +33,19 @@ var exposedServicePorts = map[int]string{
 	5986: "WinRM-S",
 }
 
-// highRiskPorts are known backdoor/RAT listeners.
-var highRiskPorts = map[int]string{
-	4444: "Metasploit default handler", 4445: "Metasploit secondary handler",
-	5555: "Android ADB / backdoor", 31337: "Back Orifice",
-	31338: "Back Orifice 2", 12345: "NetBus", 12346: "NetBus",
-	20034: "NetBus Pro", 27374: "SubSeven", 54321: "Back Orifice 2000",
-	1604: "DarkComet", 3150: "DeepThroat", 3460: "Poison Ivy",
-	5110: "ProRat", 50050: "Cobalt Strike Team Server", 1337: "Common leet port",
+// These numbers are only a review list; a port cannot identify its owner.
+var highRiskPorts = map[int]bool{
+	4444: true, 4445: true, 5555: true, 31337: true,
+	31338: true, 12345: true, 12346: true, 20034: true,
+	27374: true, 54321: true, 1604: true, 3150: true,
+	3460: true, 5110: true, 50050: true, 1337: true,
 }
 
-// mediumRiskPorts are suspicious but context-dependent.
-var mediumRiskPorts = map[int]string{
-	6666: "IRC backdoor", 6667: "IRC C2", 6668: "IRC C2", 6669: "IRC C2",
-	7777: "Tini backdoor", 9999: "Common backdoor",
-	65535: "Common backdoor test port", 19283: "SilverRAT",
-	3333: "Crypto mining (Stratum)", 5556: "Crypto mining pool",
-	14444: "XMR mining pool", 14433: "XMR mining pool",
-	45700: "XMR mining pool",
+var mediumRiskPorts = map[int]bool{
+	6666: true, 6667: true, 6668: true, 6669: true,
+	7777: true, 9999: true, 65535: true, 19283: true,
+	3333: true, 5556: true, 14444: true, 14433: true,
+	45700: true,
 }
 
 // systemProcs are excluded from listener attribution entirely.
@@ -67,6 +62,32 @@ func New() *Scanner { return &Scanner{} }
 
 func (s *Scanner) Name() string { return moduleName }
 func (s *Scanner) Heavy() bool  { return false }
+
+func wideBoundServiceFinding(service, bindAddress string, details map[string]any) core.Finding {
+	f := core.NewFinding(moduleName, core.RiskMedium,
+		fmt.Sprintf("Wide-bound %s listener: %s", service, bindAddress),
+		fmt.Sprintf("%s is bound to all local interfaces. External reachability was not tested; verify firewall scope and business need.", service))
+	f.Kind = "port.exposed_service"
+	f.EvidenceClass = core.EvidenceExposure
+	f.Confidence = 65
+	f.Details = details
+	f.MitreID = ""
+	f.Remediation = "Verify firewall and network-path exposure, and document whether the observed bind scope is expected."
+	return f
+}
+
+func associatedPortFinding(port int, details map[string]any) core.Finding {
+	f := core.NewFinding(moduleName, core.RiskInfo,
+		fmt.Sprintf("Listener on review-list port: %d", port),
+		fmt.Sprintf("A TCP listener was observed on port %d. The port number does not identify the software or its purpose.", port))
+	f.Kind = "port.listener_review_list"
+	f.EvidenceClass = core.EvidenceContext
+	f.Confidence = 80
+	f.Details = details
+	f.MitreID = ""
+	f.Remediation = "Verify the owning process identity, executable provenance, bind scope, and whether this listener is expected; preserve supporting evidence before response action."
+	return f
+}
 
 func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, error) {
 	conns, err := net.ConnectionsWithContext(ctx, "tcp")
@@ -97,46 +118,32 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 			}
 		}
 
-		// ---- Check 1: known backdoor/RAT port ----
-		if desc, ok := highRiskPorts[port]; ok {
+		// ---- Check 1: listener on a port worth reviewing ----
+		if highRiskPorts[port] {
 			reported[port] = true
-			f := core.NewFinding(moduleName, core.RiskHigh,
-				fmt.Sprintf("Backdoor port %d open: %s", port, desc),
-				fmt.Sprintf("Port %d (%s) is listening. Known backdoor/RAT port.", port, desc))
-			f.Confidence = 90
-			f.Kind = "port.known_backdoor"
-			f.Details = mkDetails()
-			f.MitreID = "T1571"
-			f.Remediation = fmt.Sprintf("Kill PID %d and investigate backdoor activity.", proc.PID)
+			f := associatedPortFinding(port, mkDetails())
 			findings = append(findings, f)
 			continue
 		}
 
 		// ---- Check 2: medium-risk port ----
-		if desc, ok := mediumRiskPorts[port]; ok {
+		if mediumRiskPorts[port] {
 			reported[port] = true
-			f := core.NewFinding(moduleName, core.RiskMedium,
-				fmt.Sprintf("Suspicious port %d open: %s", port, desc),
-				fmt.Sprintf("Port %d (%s) is listening.", port, desc))
-			f.Confidence = 65
-			f.Kind = "port.suspicious_listener"
+			f := core.NewFinding(moduleName, core.RiskInfo,
+				fmt.Sprintf("Listener on review-list port: %d", port),
+				fmt.Sprintf("A TCP listener was observed on port %d. Verify the owning process and expected service.", port))
+			f.Confidence = 80
+			f.EvidenceClass = core.EvidenceContext
+			f.Kind = "port.listener_review_list"
 			f.Details = mkDetails()
-			f.MitreID = "T1571"
-			f.Remediation = fmt.Sprintf("Investigate the process on port %d.", port)
+			f.Remediation = fmt.Sprintf("Verify the owning process and purpose of the listener on port %d.", port)
 			findings = append(findings, f)
 			continue
 		}
 
 		if desc, exposed := exposedServicePorts[port]; exposed && wideBind(c.Laddr.IP) {
 			reported[port] = true
-			f := core.NewFinding(moduleName, core.RiskMedium,
-				fmt.Sprintf("Externally exposed %s listener: %s", desc, bindAddr),
-				fmt.Sprintf("%s is bound to all interfaces; verify firewall and business need.", desc))
-			f.Kind = "port.exposed_service"
-			f.Confidence = 65
-			f.Details = mkDetails()
-			f.MitreID = "T1049"
-			f.Remediation = "Restrict the bind address and firewall scope to trusted networks."
+			f := wideBoundServiceFinding(desc, bindAddr, mkDetails())
 			findings = append(findings, f)
 			continue
 		}

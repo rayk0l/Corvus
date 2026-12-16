@@ -84,21 +84,23 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 					fmt.Sprintf("Suspicious launchd job: %s", labelOr(j, ent.Name())),
 					fmt.Sprintf("Matches '%s'.", reason))
 				f.Confidence = 75
+				f.EvidenceClass = core.EvidenceAnomaly
 				f.Details = map[string]any{
 					"label": j.Label, "path": full,
 					"program_args": cmdline, "pattern": reason,
 				}
 				f.MitreID = "T1543.001"
-				f.Remediation = "Unload and remove: launchctl unload <plist>; verify origin."
+				f.Remediation = "Preserve the plist and referenced executable, then verify command provenance, ownership, and administrator intent."
 				findings = append(findings, f)
 			}
 
 			if j.RunAtLoad && looksNetworkFetching(cmdline) {
 				f := core.NewFinding(moduleName, core.RiskMedium,
-					"launchd job auto-runs at load with network fetch",
-					fmt.Sprintf("Job %s auto-starts at load and fetches content over the network.",
+					"launchd job auto-runs a command referencing network retrieval",
+					fmt.Sprintf("Job %s is configured to start at load with command syntax associated with network retrieval; this does not establish that content was fetched.",
 						labelOr(j, ent.Name())))
 				f.Confidence = 60
+				f.EvidenceClass = core.EvidenceAnomaly
 				f.Details = map[string]any{
 					"label": j.Label, "path": full,
 					"program_args": cmdline,

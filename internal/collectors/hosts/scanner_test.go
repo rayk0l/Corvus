@@ -31,7 +31,10 @@ func TestParseEntries(t *testing.T) {
 10.0.0.5 evil.local bank.com # inline comment
 0.0.0.0 ads.example.com tracker.net
 `)
-	entries := parse(p)
+	entries, err := parse(p)
+	if err != nil {
+		t.Fatal(err)
+	}
 	got := make([]string, 0, len(entries))
 	for _, e := range entries {
 		got = append(got, e.ip+"|"+e.hostname)
@@ -48,6 +51,12 @@ func TestMatchesProtected(t *testing.T) {
 	}
 	if matchesProtected("notgoogle.com", "google.com") {
 		t.Error("suffix-only match must not count")
+	}
+}
+
+func TestParseMissingFileReportsError(t *testing.T) {
+	if _, err := parse(filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Fatal("missing hosts file must limit coverage")
 	}
 }
 

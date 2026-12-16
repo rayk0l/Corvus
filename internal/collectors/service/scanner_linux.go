@@ -63,12 +63,13 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 					fmt.Sprintf("Suspicious systemd unit: %s", ent.Name()),
 					fmt.Sprintf("%s matches '%s'.", e.Directive, reason))
 				f.Confidence = 75
+				f.EvidenceClass = core.EvidenceAnomaly
 				f.Details = map[string]any{
 					"unit": ent.Name(), "path": full,
 					"exec": trunc(e.Value, 300), "pattern": reason,
 				}
 				f.MitreID = "T1543.002"
-				f.Remediation = "Disable and investigate: systemctl disable --now <unit>."
+				f.Remediation = "Preserve the unit and referenced executable, then verify command provenance, ownership, and administrator intent."
 				findings = append(findings, f)
 			}
 
@@ -77,6 +78,7 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 					fmt.Sprintf("systemd unit runs from staging path: %s", ent.Name()),
 					fmt.Sprintf("WorkingDirectory=%s.", u.WorkingDir))
 				f.Confidence = 65
+				f.EvidenceClass = core.EvidenceAnomaly
 				f.Details = map[string]any{"unit": ent.Name(), "workdir": u.WorkingDir}
 				f.MitreID = "T1543.002"
 				findings = append(findings, f)
@@ -87,9 +89,10 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 					fmt.Sprintf("World-writable systemd unit: %s", ent.Name()),
 					"Any local user can replace what this service executes.")
 				f.Confidence = 90
+				f.EvidenceClass = core.EvidencePosture
 				f.Details = map[string]any{"unit": ent.Name(), "path": full}
 				f.MitreID = "T1543.002"
-				f.Remediation = "chmod o-w the unit file and review its contents."
+				f.Remediation = "Verify ownership and deployment intent, preserve the unit metadata, and follow approved hardening procedures if the permission is unauthorized."
 				findings = append(findings, f)
 			}
 		}

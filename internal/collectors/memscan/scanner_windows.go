@@ -79,6 +79,25 @@ type procHandle struct {
 	pid  uint32
 }
 
+type rwxInterpretation struct {
+	titlePrefix string
+	risk        core.RiskLevel
+	class       core.EvidenceClass
+	confidence  int
+}
+
+func classifyRWX(name, path string, count int, totalSize uintptr, hasLarge, trusted bool) rwxInterpretation {
+	lower := strings.ToLower(name)
+	if ((jitProcesses[lower] || knownRWXServices[lower]) && expectedInstallPath(path)) ||
+		(trusted && expectedInstallPath(path)) {
+		return rwxInterpretation{"RWX memory context", core.RiskInfo, core.EvidenceContext, 25}
+	}
+	if hasLarge || count >= 20 || totalSize >= 4<<20 {
+		return rwxInterpretation{"Unusual RWX memory", core.RiskHigh, core.EvidenceAnomaly, 60}
+	}
+	return rwxInterpretation{"RWX memory observation", core.RiskMedium, core.EvidenceAnomaly, 45}
+}
+
 func openProcess(pid uint32) *procHandle {
 	h, _, _ := procOpenProcess.Call(
 		uintptr(processQueryInfo|processVMRead), 0, uintptr(pid))
@@ -105,9 +124,12 @@ func openProcess(pid uint32) *procHandle {
 func (p *procHandle) close() { procCloseHandle.Call(uintptr(p.h)) }
 
 // rwxStats summarises one process's RWX regions.
-func (p *procHandle) rwxStats() (count int, totalSize uintptr, hasLarge bool) {
+func (p *procHandle) rwxStats(ctx context.Context) (count int, totalSize uintptr, hasLarge bool, err error) {
 	var addr uintptr
 	for {
+		if err := ctx.Err(); err != nil {
+			return count, totalSize, hasLarge, err
+		}
 		var m mbi
 		size, _, _ := procVirtualQEx.Call(
 			uintptr(p.h), addr,
@@ -131,7 +153,7 @@ func (p *procHandle) rwxStats() (count int, totalSize uintptr, hasLarge bool) {
 		}
 		addr = next
 	}
-	return
+	return count, totalSize, hasLarge, nil
 }
 
 type Scanner struct{}
@@ -142,6 +164,9 @@ func (s *Scanner) Name() string { return moduleName }
 func (s *Scanner) Heavy() bool  { return false }
 
 func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	snapshot, err := createSnapshot()
 	if err != nil {
 		return nil, fmt.Errorf("create process snapshot: %w", err)
@@ -154,10 +179,8 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 	selfPID := uint32(os.Getpid())
 
 	for {
-		select {
-		case <-ctx.Done():
-			break
-		default:
+		if err := ctx.Err(); err != nil {
+			return findings, err
 		}
 		var entry processEntry32
 		entry.Size = uint32(unsafe.Sizeof(entry))
@@ -180,45 +203,35 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 		}
 
 		lower := strings.ToLower(name)
-		isJIT := jitProcesses[lower]
-		isKnownSvc := knownRWXServices[lower]
-		count, size, large := proc.rwxStats()
+		count, size, large, err := proc.rwxStats(ctx)
 		proc.close()
+		if err != nil {
+			return findings, err
+		}
 
 		if count < 5 && !large {
 			continue
 		}
-		titlePrefix, risk, conf := "", core.RiskMedium, 45
-		switch {
-		case isKnownSvc && !large:
-			titlePrefix, risk, conf = "Expected RWX memory", core.RiskInfo, 25
-		case isJIT:
-			continue // JIT engines: RWX by design
-		default:
-			sig := wintrust.CheckFileSignature(proc.path)
-			if sig.Trusted && safeInstall(proc.path) && !large {
-				titlePrefix, risk, conf = "RWX memory (trusted vendor)", core.RiskInfo, 20
-			} else if large {
-				titlePrefix, risk, conf = "Suspicious RWX memory", core.RiskHigh, 65
-			} else {
-				titlePrefix, risk, conf = "Suspicious RWX memory", core.RiskMedium, 45
-			}
-		}
+		sig := wintrust.CheckFileSignature(proc.path)
+		classification := classifyRWX(name, proc.path, count, size, large, sig.Trusted)
 
-		f := core.NewFinding(moduleName, risk,
-			fmt.Sprintf("%s: %s (PID %d)", titlePrefix, name, pid),
+		f := core.NewFinding(moduleName, classification.risk,
+			fmt.Sprintf("%s: %s (PID %d)", classification.titlePrefix, name, pid),
 			fmt.Sprintf("Process has %d RWX memory regions (%.1f KB)%s.",
 				count, float64(size)/1024,
 				map[bool]string{true: ", including a LARGE (>1MB) region", false: ""}[large]))
-		f.Confidence = conf
+		f.EvidenceClass = classification.class
+		f.Confidence = classification.confidence
 		f.Details = map[string]any{
 			"process": name, "pid": pid, "path": proc.path,
-			"rwx_regions":   count,
-			"has_large_rwx": large,
+			"rwx_regions":     count,
+			"rwx_total_bytes": uint64(size),
+			"has_large_rwx":   large,
 		}
-		f.MitreID = "T1055"
+		f.MitreID = ""
+		f.Remediation = "Review process provenance and corroborate with content or injection-specific evidence."
 
-		key := groupKey{titlePrefix + name, lower}
+		key := groupKey{classification.titlePrefix + name, lower}
 		if first, dup := grouped[key]; dup {
 			existing, _ := first.Details["additional_pids"].([]uint32)
 			if existing == nil {
@@ -230,13 +243,17 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 		grouped[key] = &f
 		findings = append(findings, f)
 	}
+	if err := ctx.Err(); err != nil {
+		return findings, err
+	}
 	fmt.Printf("  [i] %d RWX finding(s)\n", len(findings))
 	return findings, nil
 }
 
-func safeInstall(path string) bool {
+func expectedInstallPath(path string) bool {
 	l := strings.ToLower(path)
-	return strings.HasPrefix(l, `c:\program files\`) ||
+	return strings.HasPrefix(l, `c:\windows\`) ||
+		strings.HasPrefix(l, `c:\program files\`) ||
 		strings.HasPrefix(l, `c:\program files (x86)\`)
 }
 

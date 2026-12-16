@@ -19,7 +19,15 @@ import (
 
 const moduleName = "prefetch_scanner"
 
-const prefetchDir = `C:\Windows\Prefetch`
+var prefetchDir = defaultPrefetchDir()
+
+func defaultPrefetchDir() string {
+	root := os.Getenv("SystemRoot")
+	if root == "" {
+		root = `C:\Windows`
+	}
+	return filepath.Join(root, "Prefetch")
+}
 
 var nameRe = regexp.MustCompile(`^(.+)-([0-9A-Fa-f]{8})$`)
 
@@ -69,8 +77,7 @@ func (s *Scanner) Heavy() bool  { return false }
 func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, error) {
 	entries, err := os.ReadDir(prefetchDir)
 	if err != nil {
-		fmt.Println("  [!] Prefetch dir unreadable (needs admin)")
-		return nil, nil
+		return nil, fmt.Errorf("read Prefetch directory: %w", err)
 	}
 	findings := make([]core.Finding, 0)
 	count := 0
@@ -102,20 +109,21 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 		}
 		full := filepath.Join(prefetchDir, e.Name())
 		fi, err := e.Info()
-		var lastRun string
+		var modifiedAt string
 		if err == nil {
-			lastRun = fi.ModTime().UTC().Format("2006-01-02 15:04")
+			modifiedAt = fi.ModTime().UTC().Format("2006-01-02 15:04")
 		}
 		f := core.NewFinding(moduleName, hit.Risk,
-			fmt.Sprintf("Attack tool executed: %s (%s)", exe, hit.Desc),
-			fmt.Sprintf("Prefetch evidence for '%s' — last run %s.", exe, lastRun))
-		f.Confidence = 80
+			fmt.Sprintf("Prefetch filename references tool: %s (%s)", exe, hit.Desc),
+			fmt.Sprintf("Prefetch filename references '%s'. File modification time is not a verified last execution time.", exe))
+		f.EvidenceClass = core.EvidenceAnomaly
+		f.Confidence = 60
 		f.Details = map[string]any{
 			"prefetch_file": full, "executable": exe,
-			"description": hit.Desc, "last_run_utc": lastRun,
+			"description": hit.Desc, "file_modified_at_utc": modifiedAt,
 		}
 		f.MitreID = hit.MitreID
-		f.Remediation = "Investigate the tool's execution context."
+		f.Remediation = "Verify the Prefetch artifact and investigate the tool's provenance and surrounding activity."
 		findings = append(findings, f)
 	}
 	fmt.Printf("  [i] %d prefetch file(s) analysed\n", count)

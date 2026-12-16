@@ -2,7 +2,12 @@
 
 package dns
 
-import "testing"
+import (
+	"strings"
+	"testing"
+
+	"github.com/rayk0l/corvus/internal/core"
+)
 
 func TestParseDisplayDNS(t *testing.T) {
 	sample := `
@@ -59,5 +64,31 @@ func TestEntropy(t *testing.T) {
 	}
 	if e := sldEntropy("xjqzpvdrthwlmkue.com"); e < 3.8 {
 		t.Errorf("random SLD entropy should be high, got %.2f", e)
+	}
+}
+
+func TestDomainIOCMatchReportsCacheObservationOnly(t *testing.T) {
+	f := classifyDNSName("observed.example", map[string]bool{"observed.example": true})
+	if f == nil {
+		t.Fatal("expected exact IOC-set match")
+	}
+	if f.EvidenceClass != core.EvidenceForensicTrace || f.Risk != core.RiskHigh || f.Confidence != 75 {
+		t.Fatalf("IOC cache semantics=%s/%s/%d", f.EvidenceClass, f.Risk, f.Confidence)
+	}
+	text := strings.ToLower(f.Title + " " + f.Description + " " + f.Remediation)
+	for _, unsupported := range []string{"known malicious domain", "c2", "outbound", "contacted", "block the domain"} {
+		if strings.Contains(text, unsupported) {
+			t.Errorf("cache-only observation contains unsupported %q claim: %s", unsupported, text)
+		}
+	}
+}
+
+func TestFortiTelemetryProducesNoSecurityFinding(t *testing.T) {
+	name := "fct-0123456789abcdef0123456789abcdef-longtelemetrylabel.example.com"
+	if !isTunnelingIndicator(name) {
+		t.Fatal("fixture must exercise long-label tunneling heuristic")
+	}
+	if f := classifyDNSName(name, map[string]bool{}); f != nil {
+		t.Fatalf("known Forti telemetry produced finding: %+v", f)
 	}
 }

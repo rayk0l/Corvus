@@ -43,16 +43,16 @@ func MatchBadUSB(vid, pid string) (string, bool) {
 // badUSBFinding is the shared Check-1 shape used by every platform scan.
 func badUSBFinding(d deviceInfo, desc string) core.Finding {
 	f := core.NewFinding(moduleName, core.RiskHigh,
-		fmt.Sprintf("Known BadUSB device connected: %s", desc),
-		fmt.Sprintf("Device '%s' (%s) is on the known attack-hardware list. "+
-			"If this device is not yours, treat the endpoint as compromised.",
+		fmt.Sprintf("USB identifier matched attack-hardware reference: %s", desc),
+		fmt.Sprintf("Device '%s' reports identifier %s, which appears in the local attack-hardware reference list; identifiers can be reused or spoofed and do not establish device activity.",
 			d.Friendly, strings.ToUpper(d.Vid+"/"+d.Pid)))
-	f.Confidence = 90
+	f.EvidenceClass = core.EvidenceAnomaly
+	f.Confidence = 75
 	f.Details = map[string]any{
 		"device_id": d.ID, "description": desc,
 		"class": d.Class, "vid": d.Vid, "pid": d.Pid,
 	}
 	f.MitreID = "T1200"
-	f.Remediation = "Disconnect the device; investigate what it may have executed or exfiltrated."
+	f.Remediation = "Preserve the device details, verify authorized ownership and hardware identity, and investigate corroborating endpoint activity before response action."
 	return f
 }

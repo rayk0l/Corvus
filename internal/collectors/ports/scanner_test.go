@@ -1,6 +1,11 @@
 package ports
 
-import "testing"
+import (
+	"strings"
+	"testing"
+
+	"github.com/rayk0l/corvus/internal/core"
+)
 
 func TestPortTablesIntegrity(t *testing.T) {
 	// A port must not be both high and medium risk, and never in the
@@ -36,6 +41,34 @@ func TestWideBind(t *testing.T) {
 	for _, address := range []string{"127.0.0.1", "::1", "192.168.1.10"} {
 		if wideBind(address) {
 			t.Errorf("wideBind(%q) = true", address)
+		}
+	}
+}
+
+func TestWideBoundServiceDoesNotClaimExternalReachability(t *testing.T) {
+	f := wideBoundServiceFinding("SMB", "0.0.0.0:445", map[string]any{"port": 445})
+	if f.EvidenceClass != core.EvidenceExposure {
+		t.Fatalf("evidence class=%s want EXPOSURE", f.EvidenceClass)
+	}
+	text := strings.ToLower(f.Title + " " + f.Description)
+	if strings.Contains(text, "externally exposed") || strings.Contains(text, "internet-reachable") {
+		t.Fatalf("wide bind overstates reachability: %s", text)
+	}
+	remediation := strings.ToLower(f.Remediation)
+	if strings.Contains(remediation, "restrict") || strings.Contains(remediation, "block") {
+		t.Fatalf("exposure-only finding recommends configuration mutation: %s", remediation)
+	}
+}
+
+func TestAssociatedPortFindingDoesNotClaimBackdoorOrRecommendTermination(t *testing.T) {
+	f := associatedPortFinding(4444, map[string]any{"port": 4444, "pid": int32(42)})
+	if f.EvidenceClass != core.EvidenceContext {
+		t.Fatalf("evidence class=%s want CONTEXT", f.EvidenceClass)
+	}
+	text := strings.ToLower(f.Title + " " + f.Description + " " + f.Remediation)
+	for _, forbidden := range []string{"backdoor", "metasploit", "kill", "terminate", "block"} {
+		if strings.Contains(text, forbidden) {
+			t.Errorf("port association contains %q: %s", forbidden, text)
 		}
 	}
 }

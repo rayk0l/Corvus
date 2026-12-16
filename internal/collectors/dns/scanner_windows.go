@@ -137,6 +137,51 @@ func isTunnelingIndicator(domain string) bool {
 // (fct-<32hex>-<random>); long labels are by design, not tunneling.
 var fortiTelemetry = regexp.MustCompile(`^fct-[0-9a-f]{16,}-[0-9a-z]{6,}`)
 
+func classifyDNSName(name string, badDomains map[string]bool) *core.Finding {
+	if badDomains[strings.ToLower(name)] {
+		f := core.NewFinding(moduleName, core.RiskHigh,
+			"Domain threat-intelligence set match in DNS cache: "+name,
+			"The resolver cache contained an exact name listed in the local domain threat-intelligence set. Cache presence does not establish a network connection or intent.")
+		f.EvidenceClass = core.EvidenceForensicTrace
+		f.Confidence = 75
+		f.Details = map[string]any{"domain": name, "source": "local domain IOC set"}
+		f.MitreID = ""
+		f.Remediation = "Preserve relevant cache and process evidence; identify the software or activity that resolved this name."
+		return &f
+	}
+
+	if isPotentialDGA(name) {
+		f := core.NewFinding(moduleName, core.RiskMedium,
+			"Potential DGA domain in DNS cache: "+name,
+			"Domain looks algorithmically generated (high entropy SLD).")
+		f.EvidenceClass = core.EvidenceAnomaly
+		f.Confidence = 45
+		f.Details = map[string]any{
+			"domain":  name,
+			"entropy": fmt.Sprintf("%.2f", sldEntropy(name)),
+		}
+		f.MitreID = "T1071.004"
+		f.Remediation = "Verify the domain owner; investigate the resolving process."
+		return &f
+	}
+
+	if !isTunnelingIndicator(name) {
+		return nil
+	}
+	if fortiTelemetry.MatchString(strings.SplitN(name, ".", 2)[0]) {
+		return nil
+	}
+	f := core.NewFinding(moduleName, core.RiskHigh,
+		"Possible DNS tunneling: "+name,
+		"Extremely long subdomain labels may represent data encoded into DNS queries.")
+	f.EvidenceClass = core.EvidenceAnomaly
+	f.Confidence = 60
+	f.Details = map[string]any{"domain": name}
+	f.MitreID = "T1071.004"
+	f.Remediation = "Inspect DNS traffic volume to this domain."
+	return &f
+}
+
 func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, error) {
 	out, err := exec.CommandContext(ctx, "ipconfig", "/displaydns").Output()
 	if err != nil {
@@ -164,56 +209,9 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 			continue
 		}
 
-		// ---- Check 1: known malicious domain ----
-		if badDomains[strings.ToLower(name)] {
+		if f := classifyDNSName(name, badDomains); f != nil {
 			reported[name] = true
-			f := core.NewFinding(moduleName, core.RiskCritical,
-				"Known malicious domain in DNS cache: "+name,
-				"The resolver cache holds a record for a known C2/malicious domain.")
-			f.Confidence = 90
-			f.Details = map[string]any{"domain": name, "source": "IOC match"}
-			f.MitreID = "T1071.004"
-			f.Remediation = "Block the domain, investigate the requesting process."
-			findings = append(findings, f)
-			continue
-		}
-
-		// ---- Check 2: DGA heuristics ----
-		if isPotentialDGA(name) {
-			reported[name] = true
-			f := core.NewFinding(moduleName, core.RiskMedium,
-				"Potential DGA domain in DNS cache: "+name,
-				"Domain looks algorithmically generated (high entropy SLD).")
-			f.Confidence = 45
-			f.Details = map[string]any{
-				"domain":  name,
-				"entropy": fmt.Sprintf("%.2f", sldEntropy(name)),
-			}
-			f.MitreID = "T1071.004"
-			f.Remediation = "Verify the domain owner; investigate the resolving process."
-			findings = append(findings, f)
-			continue
-		}
-
-		// ---- Check 3: tunneling indicators ----
-		if isTunnelingIndicator(name) {
-			reported[name] = true
-			risk, conf := core.RiskHigh, 60
-			desc := "Extremely long subdomain labels suggest data encoded into DNS queries."
-			if fortiTelemetry.MatchString(strings.SplitN(name, ".", 2)[0]) {
-				risk, conf = core.RiskInfo, 25
-				desc += " Matches the FortiClient per-install telemetry naming scheme."
-			}
-			f := core.NewFinding(moduleName, risk,
-				"Possible DNS tunneling: "+name, desc)
-			f.Confidence = conf
-			f.Details = map[string]any{"domain": name}
-			if risk == core.RiskInfo {
-				f.Details["fp_reason"] = "FortiClient telemetry host"
-			}
-			f.MitreID = "T1071.004"
-			f.Remediation = "Inspect DNS traffic volume to this domain."
-			findings = append(findings, f)
+			findings = append(findings, *f)
 		}
 	}
 	return findings, nil

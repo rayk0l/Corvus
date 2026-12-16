@@ -13,6 +13,7 @@ package hosts
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -105,10 +106,10 @@ type entry struct {
 }
 
 // parse reads the hosts file into individual (ip, hostname) pairs.
-func parse(path string) []entry {
+func parse(path string) ([]entry, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil // unreadable/missing -> nothing to analyse
+		return nil, err
 	}
 	defer f.Close()
 
@@ -136,7 +137,7 @@ func parse(path string) []entry {
 			})
 		}
 	}
-	return entries
+	return entries, sc.Err()
 }
 
 // matchesProtected reports hostname == d or a subdomain of d.
@@ -147,11 +148,10 @@ func matchesProtected(hostname, d string) bool {
 // Scan runs all four checks against the local hosts file.
 func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, error) {
 	path := hostsPath()
-	if _, err := os.Stat(path); err != nil {
-		return nil, nil // no hosts file on this system — not a finding
+	entries, err := parse(path)
+	if err != nil {
+		return nil, fmt.Errorf("read hosts file: %w", err)
 	}
-
-	entries := parse(path)
 	var nonDefault []entry
 	for _, e := range entries {
 		if !defaultEntries[[2]string{e.ip, e.hostname}] {
@@ -183,26 +183,27 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 						"'"+e.hostname+"' is redirected to "+e.ip+
 							". This may prevent Windows updates or access to critical services.")
 					f.Confidence = 85
+					f.EvidenceClass = core.EvidencePosture
 					f.Details = map[string]any{
 						"hostname": e.hostname, "redirected_to": e.ip,
 						"hosts_file": path, "line": e.line,
 					}
 					f.MitreID = "T1565.001"
-					f.Remediation = "Remove the entry for '" + e.hostname + "' from the hosts file."
+					f.Remediation = "Preserve the hosts file and verify whether this redirect is authorized; use approved configuration recovery if it is not."
 					findings = append(findings, f)
 				}
 			default:
-				f := core.NewFinding(moduleName, core.RiskCritical,
-					"Domain hijacked in hosts: "+e.hostname+" -> "+e.ip,
-					"'"+e.hostname+"' is redirected to suspicious IP "+e.ip+
-						". This is a strong indicator of malware DNS hijacking.")
-				f.Confidence = 95
+				f := core.NewFinding(moduleName, core.RiskHigh,
+					"Protected domain redirected in hosts: "+e.hostname+" -> "+e.ip,
+					"'"+e.hostname+"' is redirected to "+e.ip+" by a hosts-file entry; this configuration does not establish who created it or why.")
+				f.Confidence = 75
+				f.EvidenceClass = core.EvidenceAnomaly
 				f.Details = map[string]any{
 					"hostname": e.hostname, "redirected_to": e.ip,
 					"hosts_file": path, "line": e.line,
 				}
 				f.MitreID = "T1565.001"
-				f.Remediation = "Remove the malicious entry for '" + e.hostname + "' immediately."
+				f.Remediation = "Preserve the hosts file, verify the redirect's owner and purpose, and compare it with approved endpoint configuration."
 				findings = append(findings, f)
 			}
 			break // inner loop only — one protected-domain hit per entry
@@ -226,16 +227,16 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 		}
 		f := core.NewFinding(moduleName, core.RiskCritical,
 			"Security vendor domains blocked",
-			"Antivirus/security vendor domains are redirected in the hosts file. "+
-				"Malware often does this to prevent security updates and detection.")
-		f.Confidence = 90
+			"Antivirus/security vendor domains are redirected in the hosts file, which may prevent access to security services regardless of who configured the entries.")
+		f.Confidence = 80
+		f.EvidenceClass = core.EvidencePosture
 		f.Details = map[string]any{
 			"blocked_domains": strings.Join(sample, ", "),
 			"count":           len(blockedSecurity),
 			"hosts_file":      path,
 		}
 		f.MitreID = "T1562.001"
-		f.Remediation = "Remove all security vendor redirects; run an offline malware scan."
+		f.Remediation = "Preserve the hosts file and verify the redirects against approved policy; investigate their origin and endpoint activity."
 		findings = append(findings, f)
 	}
 
@@ -259,13 +260,14 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 			"Multiple domains are redirected to non-standard IPs. "+
 				"Review these entries for potential DNS hijacking.")
 		f.Confidence = 60
+		f.EvidenceClass = core.EvidenceAnomaly
 		f.Details = map[string]any{
 			"non_standard_count": len(nonAdblock),
 			"sample_entries":     strings.Join(samples, "; "),
 			"hosts_file":         path,
 		}
 		f.MitreID = "T1565.001"
-		f.Remediation = "Review and clean up the hosts file; remove unknown entries."
+		f.Remediation = "Preserve and review the hosts file, then verify unknown entries against approved configuration."
 		findings = append(findings, f)
 	}
 

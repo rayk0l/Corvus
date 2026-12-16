@@ -21,6 +21,11 @@ const moduleName = "security_config_scanner"
 
 type Scanner struct{}
 
+const (
+	bitLockerDisabledDescription = "BitLocker is off for the OS drive; this may reduce resistance to offline data access."
+	noShadowCopiesDescription    = "No local volume shadow copies were observed; other backup and recovery controls were not evaluated."
+)
+
 func New() *Scanner { return &Scanner{} }
 
 func (s *Scanner) Name() string { return moduleName }
@@ -60,7 +65,7 @@ func mk(risk core.RiskLevel, title, desc, mitre string, conf int) core.Finding {
 	}
 	f.Confidence = conf
 	f.MitreID = mitre
-	f.Remediation = "Apply the corresponding hardening baseline."
+	f.Remediation = "Verify the observed setting against the organization's approved hardening baseline."
 	return f
 }
 
@@ -204,7 +209,7 @@ func bitlockerCheck(ctx context.Context, out *[]core.Finding) {
 	}
 	if strings.Contains(l, "fullydecrypted") || strings.Contains(l, "protectionstatus : off") {
 		*out = append(*out, mk(core.RiskMedium, "System drive NOT encrypted",
-			"BitLocker is off for the OS drive; offline data extraction is trivial.",
+			bitLockerDisabledDescription,
 			"T1486", 65))
 	}
 }
@@ -238,7 +243,7 @@ func vssCheck(ctx context.Context, out *[]core.Finding) {
 	if strings.Contains(strings.ToLower(outStr), "no items found") ||
 		outStr == "" {
 		*out = append(*out, mk(core.RiskMedium, "No Volume Shadow Copies found",
-			"Without shadow copies, ransomware recovery options are minimal.",
+			noShadowCopiesDescription,
 			"T1490", 55))
 	}
 }

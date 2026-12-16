@@ -184,7 +184,7 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 				f.Confidence = 85
 				f.Details = map[string]any{"subject": c.subject, "store": storeName}
 				f.MitreID = "T1553.004"
-				f.Remediation = "Investigate; remove via certmgr.msc if not intentional."
+				f.Remediation = "Preserve certificate metadata and verify the issuer, installation source, trust purpose, and administrator intent."
 				emit(f)
 			default:
 				f := core.NewFinding(moduleName, core.RiskMedium,
