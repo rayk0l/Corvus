@@ -106,6 +106,7 @@ func TestAssessLowConfidenceHeuristicDoesNotBecomeThreatVerdict(t *testing.T) {
 
 func TestAssessHighConfidenceBehaviorIsSuspicious(t *testing.T) {
 	behavior := NewFinding("process_scanner", RiskHigh, "Encoded PowerShell", "suspicious command line")
+	behavior.EvidenceClass = EvidenceMaliciousBehavior
 	behavior.Confidence = 85
 	got := Assess([]Result{{Scanner: "process_scanner", Required: true, Status: StatusSuccess, Findings: []Finding{behavior}}}, true, false)
 	if got.Verdict != VerdictSuspiciousActivity {

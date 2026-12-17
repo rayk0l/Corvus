@@ -16,6 +16,7 @@ import (
 
 func TestPrintFindingIncludesEvidenceClass(t *testing.T) {
 	f := core.NewFinding("process_scanner", core.RiskHigh, "Encoded PowerShell", "test")
+	f.EvidenceClass = core.EvidenceMaliciousBehavior
 	f.Confidence = 80
 	var out bytes.Buffer
 	printFindingTo(&out, f)

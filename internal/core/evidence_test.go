@@ -7,12 +7,16 @@ import (
 
 func TestDefaultEvidenceClassSeparatesThreatFromSupportingObservations(t *testing.T) {
 	cases := map[string]EvidenceClass{
-		"process_scanner":           EvidenceMaliciousBehavior,
-		"prefetch_scanner":          EvidenceForensicTrace,
+		"process_scanner":           EvidenceAnomaly,
+		"file_scanner":              EvidenceAnomaly,
+		"memory_scanner":            EvidenceAnomaly,
+		"service_scanner":           EvidenceAnomaly,
+		"prefetch_scanner":          EvidenceAnomaly,
 		"attack_vector_scanner":     EvidenceAnomaly,
 		"credential_scanner":        EvidenceExposure,
 		"port_scanner":              EvidenceExposure,
 		"certificate_store_scanner": EvidencePosture,
+		"security_config_scanner":   EvidencePosture,
 		"usb_scanner":               EvidenceContext,
 	}
 	for module, want := range cases {
@@ -20,9 +24,41 @@ func TestDefaultEvidenceClassSeparatesThreatFromSupportingObservations(t *testin
 			t.Errorf("DefaultEvidenceClass(%q)=%s want %s", module, got, want)
 		}
 	}
+}
 
-	if got := DefaultEvidenceClass("security_config_scanner"); got != EvidencePosture {
-		t.Fatalf("security config class = %s, want %s", got, EvidencePosture)
+// No module default may affect the assessment: a producer that forgets to set
+// a class must not be able to move the verdict, whatever its risk/confidence.
+func TestNoModuleDefaultAffectsThreatAssessment(t *testing.T) {
+	modules := []string{
+		"process_scanner", "network_scanner", "port_scanner", "memory_scanner", "dns_scanner",
+		"scheduled_task_scanner", "certificate_store_scanner", "hosts_scanner", "persistence_scanner",
+		"ps_history_scanner", "eventlog_scanner", "usb_scanner", "attack_vector_scanner", "browser_scanner",
+		"credential_scanner", "service_scanner", "security_config_scanner", "prefetch_scanner",
+		"amcache_scanner", "file_scanner", "vulnerability_scanner", "correlation_engine", "future_scanner",
+	}
+	for _, module := range modules {
+		f := NewFinding(module, RiskCritical, "unclassified", "producer did not set a class")
+		f.Confidence = 100
+		if f.EvidenceClass.AffectsThreatAssessment() {
+			t.Fatalf("%s default class %s affects assessment", module, f.EvidenceClass)
+		}
+		got := Assess([]Result{{Scanner: module, Required: true, Status: StatusSuccess, Findings: []Finding{f}}}, true, false)
+		if got.Verdict != VerdictNoIndicators {
+			t.Fatalf("%s unclassified CRITICAL/100 finding produced verdict %s", module, got.Verdict)
+		}
+	}
+}
+
+// Explicit classification still works: the default only applies when the
+// producer is silent.
+func TestExplicitThreatClassStillDrivesVerdict(t *testing.T) {
+	f := NewFinding("file_scanner", RiskCritical, "hash match", "exact SHA-256 list match")
+	f.EvidenceClass = EvidenceConfirmedIndicator
+	f.Confidence = 98
+	f.Details = map[string]any{LocatorPath: `C:\x.exe`}
+	got := Assess([]Result{{Scanner: "file_scanner", Required: true, Status: StatusSuccess, Findings: []Finding{f}}}, true, false)
+	if got.Verdict != VerdictCompromised {
+		t.Fatalf("explicit confirmed indicator verdict = %s, want %s", got.Verdict, VerdictCompromised)
 	}
 }
 
@@ -90,14 +126,15 @@ func TestFindingJSONIncludesEvidenceClass(t *testing.T) {
 	if err := json.Unmarshal(raw, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.EvidenceClass != EvidenceMaliciousBehavior {
-		t.Fatalf("serialized evidence class = %s, want %s", got.EvidenceClass, EvidenceMaliciousBehavior)
+	if got.EvidenceClass != EvidenceAnomaly {
+		t.Fatalf("serialized evidence class = %s, want %s", got.EvidenceClass, EvidenceAnomaly)
 	}
 }
 
 func TestSortFindingsOrdersByEvidenceClassBeforeRisk(t *testing.T) {
 	posture := NewFinding("security_config_scanner", RiskCritical, "posture", "supporting")
 	threat := NewFinding("process_scanner", RiskHigh, "threat", "threat-bearing")
+	threat.EvidenceClass = EvidenceMaliciousBehavior
 	findings := []Finding{posture, threat}
 
 	SortFindings(findings)

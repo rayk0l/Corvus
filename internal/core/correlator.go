@@ -23,31 +23,27 @@ type correlationRule struct {
 	Conds         []cond
 }
 
-// v3 module keys (snake_case) replace legacy display names.
-var correlationRules = []correlationRule{
-	{
-		Name:          "System Log Clear + Disabled Security Control",
-		Kind:          "correlation.log_clear_disabled_control",
-		Description:   "A System log-clear event and disabled security control were observed on the same host.",
-		Risk:          RiskHigh,
-		EvidenceClass: EvidenceAnomaly,
-		Conds: []cond{
-			{Module: "eventlog_scanner", Kind: "eventlog.log_cleared", EvidenceClass: EvidenceMaliciousBehavior, ConfidenceMin: 75},
-			{Module: "security_config_scanner", Kind: "security.control_disabled", EvidenceClass: EvidencePosture, ConfidenceMin: 75},
-		},
-	},
-	{
-		Name:          "System Log Clear + Confirmed File Indicator",
-		Kind:          "correlation.log_clear_confirmed_file_indicator",
-		Description:   "A System log-clear event and confirmed file indicator were observed on the same host.",
-		Risk:          RiskCritical,
-		EvidenceClass: EvidenceAnomaly,
-		Conds: []cond{
-			{Module: "eventlog_scanner", Kind: "eventlog.log_cleared", EvidenceClass: EvidenceMaliciousBehavior, ConfidenceMin: 75},
-			{Module: "file_scanner", EvidenceClass: EvidenceConfirmedIndicator, ConfidenceMin: 80},
-		},
-	},
-}
+// correlationRules is intentionally empty.
+//
+// The two host-level rules that used to live here (System log clear +
+// disabled security control; System log clear + confirmed file indicator)
+// required the log-clear finding to be MALICIOUS_BEHAVIOR, while its producer
+// emits ANOMALY, so they never fired in production. They were removed instead
+// of re-enabled because neither meets the correlation contract (AGENTS.md):
+//
+//   - no shared entity links the inputs; they only co-occur on one host;
+//   - no time relationship exists: a posture setting and a hash match carry no
+//     event time comparable with the log-clear record;
+//   - the benign combination is common (maintenance log clears on hosts
+//     where LSASS PPL or a firewall profile is off by default);
+//   - the confirmed file indicator already drives the verdict on its own, so
+//     the second rule could only restate it.
+//
+// A new rule must define its linking entity, input independence, time
+// semantics, benign combinations and resulting class/risk/confidence, and ship
+// with a positive test built from the producer's real output plus a
+// benign/negative test (see TestCorrelationRulesMatchProducerSemantics).
+var correlationRules = []correlationRule{}
 
 func conditionMatches(c cond, byModule map[string][]Finding) []Finding {
 	findings := byModule[c.Module]
@@ -68,21 +64,6 @@ func conditionMatches(c cond, byModule map[string][]Finding) []Finding {
 		matched = append(matched, f)
 	}
 	return matched
-}
-
-func correlationProcessLinkage(a, b Finding) ProcessLinkage {
-	return ProcessLinkageBetween(a, b)
-}
-
-func correlationInputsMayBeDependent(findings []Finding) bool {
-	for i := range findings {
-		for j := i + 1; j < len(findings); j++ {
-			if FindingsKnownDependent(findings[i], findings[j]) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // Correlate runs every rule against the merged finding set and returns

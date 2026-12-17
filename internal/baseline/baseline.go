@@ -680,7 +680,7 @@ func validFindingKind(module, kind string) bool {
 	}
 	switch module {
 	case "correlation_engine":
-		return kind == "correlation.log_clear_disabled_control" || kind == "correlation.log_clear_confirmed_file_indicator"
+		return false // no active correlation rules; see core.correlationRules
 	case "eventlog_scanner":
 		return kind == "eventlog.log_cleared" || kind == "eventlog.service_installed"
 	case "file_scanner":

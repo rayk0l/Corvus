@@ -85,19 +85,18 @@ func evidencePriority(e EvidenceClass) int {
 	}
 }
 
-// DefaultEvidenceClass provides a conservative migration default for existing
-// collectors. New detections should set a more specific class when the module
-// default is not semantically correct.
+// DefaultEvidenceClass is the class a finding gets when its producer does not
+// set one. It is fail-safe: no module default may affect the compromise
+// assessment. A detector whose observation justifies CONFIRMED_INDICATOR,
+// MALICIOUS_BEHAVIOR or FORENSIC_TRACE must set that class explicitly, next to
+// the evidence that supports it, so a forgotten assignment can never
+// silently move the verdict.
+//
+// Modules whose observations are inherently non-threat (exposure, posture,
+// context) keep those more specific defaults; every other module, known or
+// unknown, defaults to ANOMALY.
 func DefaultEvidenceClass(module string) EvidenceClass {
 	switch strings.TrimSpace(module) {
-	case "file_scanner", "dns_scanner", "hosts_scanner", "network_scanner",
-		"process_scanner", "persistence_scanner", "scheduled_task_scanner",
-		"eventlog_scanner", "service_scanner", "memory_scanner", "correlation_engine":
-		return EvidenceMaliciousBehavior
-	case "prefetch_scanner", "amcache_scanner", "ps_history_scanner":
-		return EvidenceForensicTrace
-	case "attack_vector_scanner", "browser_scanner":
-		return EvidenceAnomaly
 	case "credential_scanner", "port_scanner":
 		return EvidenceExposure
 	case "security_config_scanner", "certificate_store_scanner", "vulnerability_scanner":
@@ -105,9 +104,6 @@ func DefaultEvidenceClass(module string) EvidenceClass {
 	case "usb_scanner":
 		return EvidenceContext
 	default:
-		// Unknown/new modules fail safe: they stay visible but cannot
-		// accidentally influence the endpoint compromise assessment until
-		// their evidence semantics are explicitly designed.
 		return EvidenceAnomaly
 	}
 }

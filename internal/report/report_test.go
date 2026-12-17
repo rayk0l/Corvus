@@ -20,10 +20,12 @@ func sampleReport() *Report {
 	r.Coverage = 72
 	confirmed := mk("file_scanner", core.RiskCritical, "Malicious file: x.exe", "T1204.002")
 	confirmed.EvidenceClass = core.EvidenceConfirmedIndicator
+	behavior := mk("process_scanner", core.RiskMedium, "Encoded PowerShell command", "T1059.001")
+	behavior.EvidenceClass = core.EvidenceMaliciousBehavior // explicit: module defaults are ANOMALY
 	r.Findings = []core.Finding{
 		confirmed,
 		mk("port_scanner", core.RiskHigh, "Backdoor port 4444 open", "T1571"),
-		mk("process_scanner", core.RiskMedium, "Encoded PowerShell command", "T1059.001"),
+		behavior,
 		mk("hosts_scanner", core.RiskInfo, "Ad-blocking hosts file", ""),
 	}
 	return r
