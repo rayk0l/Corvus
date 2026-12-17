@@ -73,6 +73,7 @@ func utf16Ptr(s string) *uint16 { p, _ := windows.UTF16PtrFromString(s); return 
 
 type storeCert struct {
 	subject, issuer string
+	thumbprint      string // SHA-1 of the DER encoding, as certmgr and PowerShell show it
 	notAfter        time.Time
 	sigOID          string
 	selfSigned      bool
@@ -102,10 +103,20 @@ func enumStore(store string) []storeCert {
 			notAfter:   filetimeToTime(ctx.CertInfo.NotAfter),
 			sigOID:     oidFrom(ctx.CertInfo.SignatureAlgorithm.ObjId),
 			selfSigned: equalBlob(ctx.CertInfo.Subject, ctx.CertInfo.Issuer),
+			thumbprint: certThumbprint(ctx),
 		}
 		out = append(out, sc)
 	}
 	return out
+}
+
+// certThumbprint is the uppercase hex SHA-1 of the encoded certificate, the
+// identifier Windows tools use (Cert:\ drive, certutil, certmgr).
+func certThumbprint(ctx *windows.CertContext) string {
+	if ctx.EncodedCert == nil || ctx.Length == 0 {
+		return ""
+	}
+	return thumbprintOf(unsafe.Slice(ctx.EncodedCert, ctx.Length))
 }
 
 func equalBlob(a, b windows.CertNameBlob) bool {
@@ -172,7 +183,7 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 					fmt.Sprintf("Self-signed certificate appears to be a %s — "+
 						"common for corporate SSL/TLS inspection. Verify ownership.", appliance))
 				f.Confidence = 55
-				f.Details = map[string]any{"subject": c.subject, "store": storeName}
+				f.Details = certDetails(c, storeName)
 				f.MitreID = "T1553.004"
 				f.Remediation = "Confirm it was installed by your IT department."
 				emit(f)
@@ -182,7 +193,7 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 					fmt.Sprintf("Self-signed certificate from untrusted issuer '%s' in %s store.",
 						c.issuer, storeName))
 				f.Confidence = 85
-				f.Details = map[string]any{"subject": c.subject, "store": storeName}
+				f.Details = certDetails(c, storeName)
 				f.MitreID = "T1553.004"
 				f.Remediation = "Preserve certificate metadata and verify the issuer, installation source, trust purpose, and administrator intent."
 				emit(f)
@@ -191,7 +202,7 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 					fmt.Sprintf("Untrusted root CA issuer: %s", c.subject),
 					fmt.Sprintf("Certificate issued by '%s' is not in the known trusted list.", c.issuer))
 				f.Confidence = 60
-				f.Details = map[string]any{"subject": c.subject, "store": storeName}
+				f.Details = certDetails(c, storeName)
 				f.MitreID = "T1553.004"
 				f.Remediation = "Verify this certificate is legitimate."
 				emit(f)
@@ -265,3 +276,11 @@ func sampleWeak(entries []aggEntry) string {
 
 // keep binary import meaningful for struct packing on some toolchains
 var _ = binary.LittleEndian
+
+func certDetails(c storeCert, storeName string) map[string]any {
+	details := map[string]any{"subject": c.subject, "store": storeName}
+	if c.thumbprint != "" {
+		details[core.LocatorThumbprint] = c.thumbprint
+	}
+	return details
+}

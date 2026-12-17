@@ -37,6 +37,8 @@ func TestBuildAggregatesMetricsAndSanitizesHostEvidence(t *testing.T) {
 	findings[0].Details["cmdline"] = `powershell -File C:\Users\secret\script.ps1`
 	findings[3].Details["remote_ip"] = "203.0.113.77"
 	findings[3].ProcessMetadataUnavailable = []string{"process_start_time"}
+	// findings[4] is a schema 3.1 FORENSIC_TRACE finding without a source
+	// locator; 3.1 predates the locator rule and must still be accepted.
 
 	rep := report.Report{
 		SchemaVersion: "3.1", Scanner: "corvus", Version: "3.1-baseline.1", BuildCommit: testCommit,

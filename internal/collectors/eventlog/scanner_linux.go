@@ -7,11 +7,18 @@ package eventlog
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/rayk0l/corvus/internal/core"
 )
 
 type Scanner struct{}
+
+var journalAuthArgs = []string{"-q", "--no-pager", "-o", "short", "-S", "-7d", "SYSLOG_FACILITY=AUTH", "SYSLOG_FACILITY=AUTHPRIV"}
+
+// journalAuthQuery is the source locator for journal-derived findings: the
+// exact query a responder can rerun to see the same records.
+var journalAuthQuery = "journalctl " + strings.Join(journalAuthArgs, " ")
 
 func New() *Scanner             { return &Scanner{} }
 func (s *Scanner) Name() string { return moduleName }
@@ -20,12 +27,14 @@ func (s *Scanner) Heavy() bool  { return false }
 func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, error) {
 	findings := make([]core.Finding, 0)
 	source := ""
+	sourceLog := ""
 
-	events, existed := collectUnixFileEvents()
+	events, paths, existed := collectUnixFileEvents()
 	if existed {
 		source = "auth log files"
+		sourceLog = strings.Join(paths, "; ")
 	} else {
-		out, ok := runSource(ctx, journalTO, "journalctl", "-q", "--no-pager", "-o", "short", "-S", "-7d", "SYSLOG_FACILITY=AUTH", "SYSLOG_FACILITY=AUTHPRIV")
+		out, ok := runSource(ctx, journalTO, "journalctl", journalAuthArgs...)
 		if !ok {
 			f := core.NewFinding(moduleName, core.RiskInfo,
 				"Authentication logs unavailable",
@@ -36,9 +45,10 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 		}
 		events = ParseAuthLog(string(out))
 		source = "journalctl"
+		sourceLog = journalAuthQuery
 	}
 
-	findings = append(findings, BuildAuthFindings(SummarizeAuth(events))...)
+	findings = append(findings, BuildAuthFindings(SummarizeAuth(events), sourceLog)...)
 	if len(events) > 0 {
 		sum := core.NewFinding(moduleName, core.RiskInfo,
 			fmt.Sprintf("Auth audit complete: %d event(s) from %s", len(events), source),

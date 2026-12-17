@@ -337,3 +337,43 @@ func TestGroupedServiceEventsRetainStrongestPathConcern(t *testing.T) {
 		t.Fatalf("grouped service lost strongest concern: %+v", findings)
 	}
 }
+
+func TestSecurityAndServiceEventsCarryRecordLocators(t *testing.T) {
+	failed := make([]evt, 0, 12)
+	for i := 0; i < 12; i++ {
+		failed = append(failed, evt{ID: 4625, RecordID: uint64(900 - i), Time: "2026-12-01T10:00:00Z",
+			Data: map[string]string{"TargetUserName": "svc"}})
+	}
+	logon := failedLogonFinding(failed)
+	if logon == nil || logon.RawObservationID != "Security:4625:900" {
+		t.Fatalf("4625 finding = %+v", logon)
+	}
+	if ids, _ := logon.Details["sample_record_ids"].([]uint64); len(ids) != 5 || ids[0] != 900 {
+		t.Fatalf("sample_record_ids = %v", logon.Details["sample_record_ids"])
+	}
+	if failedLogonFinding(failed[:9]) != nil {
+		t.Fatal("below-threshold 4625 events must not produce a finding")
+	}
+
+	account := newAccountFinding(evt{ID: 4720, RecordID: 77, Time: "2026-12-01T10:00:00Z"}, "newuser")
+	if account.RawObservationID != "Security:4720:77" {
+		t.Fatalf("4720 raw id = %q", account.RawObservationID)
+	}
+	if noID := newAccountFinding(evt{ID: 4720}, "newuser"); noID.RawObservationID != "" {
+		t.Fatalf("missing record id must not invent a locator: %q", noID.RawObservationID)
+	}
+
+	grouped := serviceInstallFindings([]evt{
+		{ID: 7045, RecordID: 10, Data: map[string]string{"ServiceName": "Svc", "ImagePath": `C:\Windows\System32\svc.exe`}},
+		{ID: 7045, RecordID: 11, Data: map[string]string{"ServiceName": "Svc", "ImagePath": `C:\Users\Public\svc.exe`}},
+	})
+	if len(grouped) != 1 {
+		t.Fatalf("grouped = %+v", grouped)
+	}
+	if grouped[0].RawObservationID != "System:7045:11" {
+		t.Fatalf("grouped 7045 raw id should follow the strongest concern: %q", grouped[0].RawObservationID)
+	}
+	if ids, _ := grouped[0].Details["record_ids"].([]uint64); len(ids) != 2 {
+		t.Fatalf("record_ids = %v", grouped[0].Details["record_ids"])
+	}
+}

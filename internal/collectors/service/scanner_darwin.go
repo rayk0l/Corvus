@@ -118,7 +118,7 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 					fmt.Sprintf("launchd job runs from staging path: %s", labelOr(j, ent.Name())),
 					fmt.Sprintf("Program at %s.", target))
 				f.Confidence = 65
-				f.Details = map[string]any{"label": j.Label, "program": target}
+				f.Details = map[string]any{"label": j.Label, "program": target, "path": full}
 				f.MitreID = "T1543.001"
 				findings = append(findings, f)
 			}

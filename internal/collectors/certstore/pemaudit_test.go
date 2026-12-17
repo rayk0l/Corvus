@@ -260,7 +260,7 @@ func validCA(t *testing.T, cn string) (*x509.Certificate, []byte) {
 
 func TestAuditCertsUnknownRootFinding(t *testing.T) {
 	known, knownDER := validCA(t, "Corvus Known Root CA")
-	rogue, _ := validCA(t, "Corvus Rogue Root CA")
+	rogue, rogueDER := validCA(t, "Corvus Rogue Root CA")
 	trusted := map[string]bool{fpOfDER(knownDER): true}
 
 	findings := auditCerts([]*x509.Certificate{known, rogue}, auditNow, trusted)
@@ -281,6 +281,17 @@ func TestAuditCertsUnknownRootFinding(t *testing.T) {
 	sample, _ := f.Details["sample"].([]string)
 	if len(sample) != 1 || sample[0] != "CN=Corvus Rogue Root CA" {
 		t.Errorf("sample = %v, want the rogue subject only", sample)
+	}
+	fingerprints, _ := f.Details["sample_sha256"].([]string)
+	if len(fingerprints) != 1 || fingerprints[0] != fpOfDER(rogueDER) {
+		t.Errorf("sample_sha256 = %v, want the rogue fingerprint aligned with the subject", fingerprints)
+	}
+}
+
+func TestThumbprintMatchesWindowsSHA1Format(t *testing.T) {
+	// SHA-1("abc"), uppercase as certmgr and the Cert: drive display it.
+	if got := thumbprintOf([]byte("abc")); got != "A9993E364706816ABA3E25717850C26C9CD0D89D" {
+		t.Fatalf("thumbprint = %s", got)
 	}
 }
 

@@ -60,8 +60,9 @@ func runSource(ctx context.Context, timeout time.Duration, name string, args ...
 }
 
 // collectUnixFileEvents reads file sources; existed=false means no
-// source file was present (caller falls back to journalctl).
-func collectUnixFileEvents() (events []AuthEvent, existed bool) {
+// source file was present (caller falls back to journalctl). paths lists the
+// files that were present, for the findings' source locator.
+func collectUnixFileEvents() (events []AuthEvent, paths []string, existed bool) {
 	events = []AuthEvent{}
 	for _, p := range authSources() {
 		data, ok, err := readTail(p, authTailCap)
@@ -69,9 +70,10 @@ func collectUnixFileEvents() (events []AuthEvent, existed bool) {
 			continue
 		}
 		existed = true
+		paths = append(paths, p)
 		if err == nil {
 			events = append(events, ParseAuthLog(string(data))...)
 		}
 	}
-	return events, existed
+	return events, paths, existed
 }

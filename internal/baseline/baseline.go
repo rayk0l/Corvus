@@ -457,7 +457,9 @@ func (aggregate *Aggregate) addFindings(findings []core.Finding) error {
 	legacyKeys := make(map[string]struct{})
 	projectableThisRun := 0
 	for _, finding := range findings {
-		if err := finding.Validate(); err != nil {
+		// Schema 3.1 reports predate the source-locator rule, so only the
+		// 3.1 shape contract applies to baseline inputs.
+		if err := finding.ValidateShape(); err != nil {
 			return fmt.Errorf("invalid finding: %w", err)
 		}
 		if !validFindingModule(finding.Module) || !validFindingKind(finding.Module, finding.Kind) {

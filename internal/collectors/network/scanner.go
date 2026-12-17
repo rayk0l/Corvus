@@ -292,7 +292,7 @@ func analyseConnectionsContext(ctx context.Context, observations []connectionObs
 				f.Kind = "network.threat_intel_peer"
 				f.EvidenceClass = core.EvidenceAnomaly
 				f.Confidence = 95
-				f.Details = mkDetails(nil)
+				f.Details = mkDetails(map[string]any{"indicator_list": "tp/bad_ips.txt"})
 				attachIdentity(&f)
 				f.Remediation = "Verify the local intelligence entry and preserve relevant process and network evidence for investigation."
 				findings = append(findings, f)
@@ -313,7 +313,7 @@ func analyseConnectionsContext(ctx context.Context, observations []connectionObs
 			f.Kind = "network.tor_exit_peer"
 			f.EvidenceClass = core.EvidenceContext
 			f.Confidence = 55
-			f.Details = mkDetails(map[string]any{"tor_exit_node": true})
+			f.Details = mkDetails(map[string]any{"tor_exit_node": true, "indicator_list": "tp/tor_exits.txt"})
 			attachIdentity(&f)
 			f.Remediation = "Verify whether this Tor peer is expected and preserve relevant network context."
 			if observation.processName != "" {

@@ -11,8 +11,10 @@ import (
 	"os"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
+	"github.com/rayk0l/corvus/internal/collectorutil"
 	"github.com/rayk0l/corvus/internal/core"
 	"github.com/rayk0l/corvus/internal/wintrust"
 )
@@ -205,6 +207,7 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 		lower := strings.ToLower(name)
 		count, size, large, err := proc.rwxStats(ctx)
 		proc.close()
+		observedAt := time.Now().UTC() // region walk finished for this PID
 		if err != nil {
 			return findings, err
 		}
@@ -228,8 +231,14 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 			"rwx_total_bytes": uint64(size),
 			"has_large_rwx":   large,
 		}
+		if sig.NotAccessed != "" {
+			f.Details["signature_status"] = "not verified: " + sig.NotAccessed
+		}
 		f.MitreID = ""
 		f.Remediation = "Review process provenance and corroborate with content or injection-specific evidence."
+		f.ObservedAt = &observedAt
+		f.Details["time_semantics"] = "end of the memory-region walk for this PID"
+		collectorutil.StampProcessIdentity(&f, collectorutil.LookupProcessInfo(ctx, int32(pid)), int32(pid), observedAt)
 
 		key := groupKey{classification.titlePrefix + name, lower}
 		if first, dup := grouped[key]; dup {

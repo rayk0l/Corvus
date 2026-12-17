@@ -76,6 +76,18 @@ func OpenHive(profile core.UserProfile) (h *Hive, err error) {
 	return h, nil
 }
 
+// SID is the security identifier of the profile that owns this hive.
+func (h *Hive) SID() string { return h.profile.SID }
+
+// OfflinePath is the NTUSER.DAT file parsed offline, or "" when the hive was
+// read live under HKEY_USERS.
+func (h *Hive) OfflinePath() string {
+	if h.profile.HiveLoaded {
+		return ""
+	}
+	return h.profile.HivePath
+}
+
 func (h *Hive) Close() error {
 	if h.file != nil {
 		return h.file.Close()

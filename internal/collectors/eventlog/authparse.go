@@ -181,8 +181,10 @@ const (
 	maxListedUsers   = 8
 )
 
-// BuildAuthFindings turns aggregated stats into report findings.
-func BuildAuthFindings(s *AuthSummary) []core.Finding {
+// BuildAuthFindings turns aggregated stats into report findings. sourceLog
+// names where the parsed records live (log file paths or the log query) and
+// is stamped on every finding as its source locator.
+func BuildAuthFindings(s *AuthSummary, sourceLog string) []core.Finding {
 	findings := make([]core.Finding, 0)
 
 	for _, st := range s.SuccessAfterFailures() {
@@ -212,11 +214,16 @@ func BuildAuthFindings(s *AuthSummary) []core.Finding {
 		if st.Count >= bruteForceHighAt {
 			risk = core.RiskHigh
 		}
+		// Failed attempts alone show that someone tried, not that access was
+		// gained; internet-facing SSH sees this constantly. This matches the
+		// Windows 4625 classification. A later success from the same IP is the
+		// separate, stronger "Successful login after failed attempts" trace.
 		f := core.NewFinding(moduleName, risk,
-			fmt.Sprintf("Brute-force pattern from %s", st.IP),
-			fmt.Sprintf("%d failed authentication attempt(s).", st.Count))
-		f.EvidenceClass = core.EvidenceForensicTrace
-		f.Confidence = 85
+			fmt.Sprintf("Repeated failed authentication from %s", st.IP),
+			fmt.Sprintf("%d failed authentication attempt(s) from this address were logged. "+
+				"Failures alone do not show that any attempt succeeded.", st.Count))
+		f.EvidenceClass = core.EvidenceAnomaly
+		f.Confidence = 80
 		f.MitreID = "T1110"
 		f.Details = map[string]any{
 			"ip": st.IP, "failures": st.Count, "attempted_users": st.Users,
@@ -248,6 +255,14 @@ func BuildAuthFindings(s *AuthSummary) []core.Finding {
 		findings = append(findings, f)
 	}
 
+	if sourceLog != "" {
+		for i := range findings {
+			if findings[i].Details == nil {
+				findings[i].Details = map[string]any{}
+			}
+			findings[i].Details[core.LocatorSourceLog] = sourceLog
+		}
+	}
 	return findings
 }
 

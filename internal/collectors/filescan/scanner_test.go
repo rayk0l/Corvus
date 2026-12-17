@@ -2,7 +2,9 @@ package filescan
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -371,6 +373,17 @@ func TestStringSignatureFindingIsSupportingAnomaly(t *testing.T) {
 	if f.EvidenceClass != core.EvidenceAnomaly || f.Confidence != 55 || f.MitreID != "" {
 		t.Fatalf("string finding semantics = class %s confidence %d mitre %q", f.EvidenceClass, f.Confidence, f.MitreID)
 	}
+	content := []byte("prefix sekurlsa::logonpasswords suffix")
+	wantSum := sha256.Sum256(content)
+	if got, _ := f.Details[core.LocatorSHA256].(string); got != hex.EncodeToString(wantSum[:]) {
+		t.Fatalf("string finding sha256 = %q", got)
+	}
+	if got, _ := f.Details["size_bytes"].(int64); got != int64(len(content)) {
+		t.Fatalf("size_bytes = %v", f.Details["size_bytes"])
+	}
+	if got, _ := f.Details["modified_at"].(string); got == "" {
+		t.Fatal("modified_at missing")
+	}
 	combined := strings.ToLower(f.Title + " " + f.Description + " " + f.Remediation)
 	for _, forbidden := range []string{"malware signature", "delete", "quarantine", "executed"} {
 		if strings.Contains(combined, forbidden) {
@@ -636,6 +649,32 @@ func TestSupportingYARAFindingUsesNonDestructiveWording(t *testing.T) {
 		if strings.Contains(text, forbidden) {
 			t.Errorf("supporting YARA wording contains %q: %s", forbidden, text)
 		}
+	}
+}
+
+func TestYARAFindingLocatorRecordsNamespaceHashAndMetadata(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sample.bin")
+	if err := os.WriteFile(path, []byte("abc"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newYARAFinding(path, yaraMatch{Rule: "rule_x", Namespace: "malware_rules"})
+	addFileLocator(&f, "ab12", info)
+	if f.Details["yara_namespace"] != "malware_rules" || f.Details[core.LocatorSHA256] != "ab12" ||
+		f.Details["size_bytes"] != int64(3) || f.Details["modified_at"] == "" {
+		t.Fatalf("YARA locator details = %+v", f.Details)
+	}
+
+	unhashed := newYARAFinding(path, yaraMatch{Rule: "rule_x"})
+	addFileLocator(&unhashed, "", nil)
+	if _, present := unhashed.Details[core.LocatorSHA256]; present {
+		t.Fatal("failed hashing must not produce a sha256 locator")
+	}
+	if unhashed.Details[core.LocatorPath] != path {
+		t.Fatal("path locator must remain when hashing failed")
 	}
 }
 

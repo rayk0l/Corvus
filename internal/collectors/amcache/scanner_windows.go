@@ -6,10 +6,12 @@ package amcache
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/windows/registry"
 
@@ -27,7 +29,61 @@ func New() *Scanner { return &Scanner{} }
 func (s *Scanner) Name() string { return moduleName }
 func (s *Scanner) Heavy() bool  { return false }
 
-func toolFinding(source, path, desc string, risk core.RiskLevel, mitre string) core.Finding {
+// artifactLocator points at the registry value a tool-name reference was read
+// from, so a responder can open the same value.
+type artifactLocator struct {
+	RegistryKey string // full key, rooted at HKCU, HKU\<SID> or HKLM
+	ValueName   string
+	SID         string
+	HiveFile    string // NTUSER.DAT path when the hive was parsed offline
+	// BAMTimestamp is the leading 64-bit FILETIME of a BAM/DAM value. The
+	// layout is community-documented, not published by Microsoft.
+	BAMTimestamp *time.Time
+}
+
+func (loc artifactLocator) apply(details map[string]any) {
+	if loc.RegistryKey != "" {
+		details[core.LocatorRegistryKey] = loc.RegistryKey
+	}
+	if loc.ValueName != "" {
+		details["value_name"] = loc.ValueName
+	}
+	if loc.SID != "" {
+		details["sid"] = loc.SID
+	}
+	if loc.HiveFile != "" {
+		details["hive_file"] = loc.HiveFile
+	}
+	if loc.BAMTimestamp != nil {
+		details["bam_timestamp"] = loc.BAMTimestamp.UTC().Format(time.RFC3339)
+		details["bam_timestamp_semantics"] = "leading FILETIME of the BAM/DAM value; community-documented layout, commonly read as last execution time"
+	}
+}
+
+// bamFiletime decodes the leading little-endian FILETIME of a BAM/DAM value.
+// Zero or implausible values return nil rather than an invented time.
+func bamFiletime(data []byte) *time.Time {
+	if len(data) < 8 {
+		return nil
+	}
+	ticks := binary.LittleEndian.Uint64(data[:8])
+	if ticks == 0 {
+		return nil
+	}
+	const ticksPerSecond = 10_000_000
+	const epochDelta = 11644473600 // seconds between 1601-01-01 and 1970-01-01
+	seconds := int64(ticks/ticksPerSecond) - epochDelta
+	if seconds <= 0 {
+		return nil
+	}
+	when := time.Unix(seconds, int64(ticks%ticksPerSecond)*100).UTC()
+	if when.Year() < 2000 || when.After(time.Now().Add(24*time.Hour)) {
+		return nil
+	}
+	return &when
+}
+
+func toolFinding(source, path, desc string, risk core.RiskLevel, mitre string, loc artifactLocator) core.Finding {
 	if source == "MUICache" {
 		f := core.NewFinding(moduleName, core.RiskInfo,
 			fmt.Sprintf("Tool-name reference (MUICache): %s", filepath.Base(path)),
@@ -35,6 +91,7 @@ func toolFinding(source, path, desc string, risk core.RiskLevel, mitre string) c
 		f.EvidenceClass = core.EvidenceContext
 		f.Confidence = 40
 		f.Details = map[string]any{"source": source, "path": path}
+		loc.apply(f.Details)
 		f.MitreID = ""
 		f.Remediation = "Confirm whether the referenced tool is expected; seek independent execution evidence if relevant."
 		return f
@@ -45,6 +102,7 @@ func toolFinding(source, path, desc string, risk core.RiskLevel, mitre string) c
 	f.EvidenceClass = core.EvidenceAnomaly
 	f.Confidence = 65
 	f.Details = map[string]any{"source": source, "path": path}
+	loc.apply(f.Details)
 	f.MitreID = mitre
 	f.Remediation = "Review the tool's provenance and surrounding activity for suspicious context."
 	return f
@@ -80,7 +138,7 @@ func scanUserAssist(out *[]core.Finding) {
 			if hit, found := collectorutil.MatchSuspiciousTool(
 				strings.ToLower(filepath.Base(decoded))); found {
 				*out = append(*out, toolFinding("UserAssist", decoded, hit.Desc,
-					hit.Risk, hit.MitreID))
+					hit.Risk, hit.MitreID, artifactLocator{RegistryKey: `HKCU\` + countPath, ValueName: encoded}))
 			}
 		}
 	}
@@ -129,7 +187,12 @@ func scanBAMDAM(out *[]core.Finding) {
 				if hit, found := collectorutil.MatchSuspiciousTool(
 					strings.ToLower(filepath.Base(path))); found {
 					*out = append(*out, toolFinding(strings.ToUpper(svc), path,
-						hit.Desc, hit.Risk, hit.MitreID))
+						hit.Desc, hit.Risk, hit.MitreID, artifactLocator{
+							RegistryKey:  `HKLM\` + base + `\` + sid,
+							ValueName:    vn,
+							SID:          sid,
+							BAMTimestamp: bamFiletime(data),
+						}))
 				}
 			}
 			k.Close()
@@ -164,7 +227,7 @@ func scanMUICache(out *[]core.Finding) {
 		if hit, found := collectorutil.MatchSuspiciousTool(
 			strings.ToLower(filepath.Base(clean))); found {
 			*out = append(*out, toolFinding("MUICache", clean, hit.Desc,
-				hit.Risk, hit.MitreID))
+				hit.Risk, hit.MitreID, artifactLocator{RegistryKey: `HKCU\` + mui, ValueName: n}))
 		}
 	}
 }
@@ -219,11 +282,13 @@ func scanProfileHive(hive *profiles.Hive, out *[]core.Finding) error {
 				continue
 			}
 			if hit, found := collectorutil.MatchSuspiciousTool(strings.ToLower(filepath.Base(decoded))); found {
-				*out = append(*out, toolFinding("UserAssist", decoded, hit.Desc, hit.Risk, hit.MitreID))
+				*out = append(*out, toolFinding("UserAssist", decoded, hit.Desc, hit.Risk, hit.MitreID,
+					hiveLocator(hive, base+`\`+guid+`\Count`, value)))
 			}
 		}
 	}
-	values, err := hive.ValueNames(`SOFTWARE\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache`)
+	const muiKey = `SOFTWARE\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache`
+	values, err := hive.ValueNames(muiKey)
 	if err != nil {
 		return err
 	}
@@ -233,8 +298,20 @@ func scanProfileHive(hive *profiles.Hive, out *[]core.Finding) error {
 			continue
 		}
 		if hit, found := collectorutil.MatchSuspiciousTool(strings.ToLower(filepath.Base(name))); found {
-			*out = append(*out, toolFinding("MUICache", name, hit.Desc, hit.Risk, hit.MitreID))
+			*out = append(*out, toolFinding("MUICache", name, hit.Desc, hit.Risk, hit.MitreID,
+				hiveLocator(hive, muiKey, value)))
 		}
 	}
 	return nil
+}
+
+// hiveLocator names a value in a per-user hive by its logical HKU\<SID> key,
+// plus the NTUSER.DAT file when the hive was parsed offline.
+func hiveLocator(hive *profiles.Hive, key, value string) artifactLocator {
+	return artifactLocator{
+		RegistryKey: `HKU\` + hive.SID() + `\` + key,
+		ValueName:   value,
+		SID:         hive.SID(),
+		HiveFile:    hive.OfflinePath(),
+	}
 }

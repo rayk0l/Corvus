@@ -87,7 +87,7 @@ func TestAnalyseConnectionsFindingSemantics(t *testing.T) {
 				details: map[string]any{
 					"remote_ip": "203.0.113.10", "remote_port": 8443,
 					"process": "agent.exe", "process_path": `C:\Program Files\Agent\agent.exe`,
-					"pid": int32(101),
+					"pid": int32(101), "indicator_list": "tp/bad_ips.txt",
 				},
 			},
 		},
@@ -119,7 +119,7 @@ func TestAnalyseConnectionsFindingSemantics(t *testing.T) {
 				details: map[string]any{
 					"remote_ip": "198.51.100.20", "remote_port": 9001,
 					"process": "browser.exe", "process_path": `C:\Program Files\Browser\browser.exe`,
-					"pid": int32(202), "tor_exit_node": true,
+					"pid": int32(202), "tor_exit_node": true, "indicator_list": "tp/tor_exits.txt",
 				},
 			},
 		},

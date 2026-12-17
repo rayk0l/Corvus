@@ -84,14 +84,14 @@ func TestSummarizeAndFindings(t *testing.T) {
 		t.Errorf("success-after-failures = %+v", saf)
 	}
 
-	fs := BuildAuthFindings(s)
+	fs := BuildAuthFindings(s, "/var/log/auth.log")
 	joined := ""
 	for _, f := range fs {
 		joined += f.Title + "|"
 	}
 	for _, want := range []string{
 		"Successful login after failed attempts",
-		"Brute-force pattern",
+		"Repeated failed authentication from",
 		"sudo policy violations",
 	} {
 		if !strings.Contains(joined, want) {
@@ -100,14 +100,18 @@ func TestSummarizeAndFindings(t *testing.T) {
 	}
 
 	assertClassByTitlePrefix(t, fs, "Successful login after failed attempts", core.EvidenceForensicTrace)
-	assertClassByTitlePrefix(t, fs, "Brute-force pattern", core.EvidenceForensicTrace)
+	assertClassByTitlePrefix(t, fs, "Repeated failed authentication from", core.EvidenceAnomaly)
 	assertClassByTitlePrefix(t, fs, "sudo policy violations", core.EvidenceForensicTrace)
 	assertClassByTitlePrefix(t, fs, "Privileged sessions opened", core.EvidenceContext)
 	for _, finding := range fs {
-		if strings.HasPrefix(finding.Title, "Brute-force pattern") {
+		if strings.HasPrefix(finding.Title, "Repeated failed authentication from") {
 			remediation := strings.ToLower(finding.Remediation)
 			if strings.Contains(remediation, "block") || strings.Contains(remediation, "firewall") {
-				t.Fatalf("forensic trace remediation is destructive: %s", finding.Remediation)
+				t.Fatalf("anomaly remediation is destructive: %s", finding.Remediation)
+			}
+			if strings.Contains(strings.ToLower(finding.Title+finding.Description), "brute") ||
+				!strings.Contains(finding.Description, "do not show that any attempt succeeded") {
+				t.Fatalf("failure count is worded as an attack: %q / %q", finding.Title, finding.Description)
 			}
 		}
 	}
@@ -125,4 +129,47 @@ func assertClassByTitlePrefix(t *testing.T, findings []core.Finding, prefix stri
 		}
 	}
 	t.Fatalf("finding with title prefix %q not found", prefix)
+}
+
+// Failed attempts alone, however many, must not make the endpoint suspicious:
+// internet-facing SSH sees them constantly. Only a later success from the
+// same source is a forensic trace that may affect the verdict.
+func TestFailedAuthenticationAloneDoesNotAffectVerdict(t *testing.T) {
+	failuresOnly := &AuthSummary{failed: map[string]int{"203.0.113.7": bruteForceHighAt * 4}, users: map[string]map[string]bool{"203.0.113.7": {"root": true}}}
+	failuresOnlyFindings := BuildAuthFindings(failuresOnly, "/var/log/auth.log")
+	if len(failuresOnlyFindings) != 1 || failuresOnlyFindings[0].EvidenceClass != core.EvidenceAnomaly {
+		t.Fatalf("findings=%+v", failuresOnlyFindings)
+	}
+	if v := core.Assess([]core.Result{{Status: core.StatusSuccess, Findings: failuresOnlyFindings}}, true, false).Verdict; v != core.VerdictNoIndicators {
+		t.Fatalf("failed attempts alone produced verdict %s", v)
+	}
+}
+
+// Forensic auth findings may move the verdict, so each must name the log it
+// came from; otherwise Validate drops it and the collector turns partial.
+func TestAuthFindingsCarrySourceLogLocator(t *testing.T) {
+	s := &AuthSummary{
+		failed:     map[string]int{"198.51.100.9": 3},
+		users:      map[string]map[string]bool{"198.51.100.9": {"admin": true}},
+		accepted:   map[string]string{"198.51.100.9": "admin"},
+		sudoDenied: 1,
+	}
+	const source = "/var/log/auth.log; /var/log/secure"
+	findings := BuildAuthFindings(s, source)
+	if len(findings) == 0 {
+		t.Fatal("expected findings")
+	}
+	for _, f := range findings {
+		if got, _ := f.Details[core.LocatorSourceLog].(string); got != source {
+			t.Fatalf("%q source_log = %q", f.Title, got)
+		}
+		if err := f.Validate(); err != nil {
+			t.Fatalf("%q: %v", f.Title, err)
+		}
+	}
+	for _, f := range BuildAuthFindings(s, "") {
+		if f.EvidenceClass.AffectsThreatAssessment() && f.Validate() == nil {
+			t.Fatalf("%q validated without a source locator", f.Title)
+		}
+	}
 }

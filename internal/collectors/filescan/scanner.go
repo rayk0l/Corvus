@@ -535,6 +535,22 @@ func installerEvidenceClass(confidence int) core.EvidenceClass {
 	return core.EvidenceAnomaly
 }
 
+// addFileLocator records the content identity and file metadata observed for
+// a content match, so a responder can confirm the same bytes are still there.
+// The hash is omitted when hashing failed; it is never guessed.
+func addFileLocator(f *core.Finding, sumHex string, info os.FileInfo) {
+	if f.Details == nil {
+		f.Details = map[string]any{}
+	}
+	if sumHex != "" {
+		f.Details[core.LocatorSHA256] = sumHex
+	}
+	if info != nil {
+		f.Details["size_bytes"] = info.Size()
+		f.Details["modified_at"] = info.ModTime().UTC().Format(time.RFC3339)
+	}
+}
+
 func newYARAFinding(path string, match yaraMatch) core.Finding {
 	class, risk, confidence := classifyYARAMatch(match)
 	f := core.NewFinding(moduleName, risk,
@@ -543,7 +559,7 @@ func newYARAFinding(path string, match yaraMatch) core.Finding {
 	f.EvidenceClass = class
 	f.Confidence = confidence
 	f.Details = map[string]any{
-		"path": path, "yara_rule": match.Rule,
+		"path": path, "yara_rule": match.Rule, "yara_namespace": match.Namespace,
 		"tags": strings.Join(match.Tags, ","), "detection": "YARA",
 	}
 	if class == core.EvidenceConfirmedIndicator {
@@ -848,6 +864,7 @@ func (st *scanState) scanFile(path, ext string) {
 					"matched_strings": strings.Join(m.matched, ", "),
 					"detection":       "Signature Match",
 				}
+				addFileLocator(&f, sumHex, info)
 				f.MitreID = ""
 				f.Remediation = "Review the matched strings, file provenance, signature, and independent execution evidence."
 				applySignedVendorDowngrade(&f, path)
@@ -907,6 +924,7 @@ func (st *scanState) scanFile(path, ext string) {
 					continue
 				}
 				f := newYARAFinding(path, m)
+				addFileLocator(&f, sumHex, info)
 				if f.EvidenceClass == core.EvidenceAnomaly {
 					applySignedVendorDowngrade(&f, path)
 					softenTrustedGenericYARA(&f, wintrust.CheckFileSignature(path))

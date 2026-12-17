@@ -150,6 +150,10 @@ func serviceInstallFinding(event evt) core.Finding {
 			"event_count": 1, "when": event.Time,
 		})
 	f.EvidenceClass = class
+	if event.RecordID != 0 {
+		f.RawObservationID = fmt.Sprintf("System:7045:%d", event.RecordID)
+		f.Details["record_ids"] = []uint64{event.RecordID}
+	}
 	if class == core.EvidenceContext {
 		f.MitreID = ""
 		f.Remediation = "Verify that the installed service and publisher are expected."
@@ -157,6 +161,22 @@ func serviceInstallFinding(event evt) core.Finding {
 		f.Remediation = "Preserve the service configuration and verify the image path, publisher, and installation source."
 	}
 	return f
+}
+
+// sampleRecordIDs returns up to limit non-zero EventRecordIDs, in query order,
+// so an aggregated finding still points at concrete records.
+func sampleRecordIDs(events []evt, limit int) []uint64 {
+	ids := make([]uint64, 0, limit)
+	for _, event := range events {
+		if event.RecordID == 0 {
+			continue
+		}
+		ids = append(ids, event.RecordID)
+		if len(ids) == limit {
+			break
+		}
+	}
+	return ids
 }
 
 func serviceInstallFindings(events []evt) []core.Finding {
@@ -179,6 +199,12 @@ func serviceInstallFindings(events []evt) []core.Finding {
 		existing := &findings[index]
 		count, _ := existing.Details["event_count"].(int)
 		existing.Details["event_count"] = count + 1
+		if ids, ok := finding.Details["record_ids"].([]uint64); ok {
+			existingIDs, _ := existing.Details["record_ids"].([]uint64)
+			if len(existingIDs) < 5 {
+				existing.Details["record_ids"] = append(existingIDs, ids...)
+			}
+		}
 		paths, _ := existing.Details["image_paths"].([]string)
 		path, _ := finding.Details["image_path"].(string)
 		seenPath := false
@@ -200,11 +226,70 @@ func serviceInstallFindings(events []evt) []core.Finding {
 			existing.Remediation = finding.Remediation
 			existing.Description = finding.Description
 			existing.ObservedAt = finding.ObservedAt
+			existing.RawObservationID = finding.RawObservationID
 			existing.Details["image_path"] = path
 			existing.Details["when"] = finding.Details["when"]
 		}
 	}
 	return findings
+}
+
+// failedLogonFinding aggregates 4625 events; nil below the reporting threshold.
+func failedLogonFinding(events []evt) *core.Finding {
+	if len(events) < 10 {
+		return nil
+	}
+	perAccount := map[string]int{}
+	for _, e := range events {
+		acct := dataOr(e, "TargetUserName")
+		if acct != "" && acct != "-" {
+			perAccount[acct]++
+		}
+	}
+	worstAcct, worstCount := "", 0
+	for a, c := range perAccount {
+		if c > worstCount {
+			worstAcct, worstCount = a, c
+		}
+	}
+	risk := core.RiskMedium
+	if len(events) >= 30 {
+		risk = core.RiskHigh
+	}
+	title := fmt.Sprintf("Repeated failed logon events: %d in 7 days", len(events))
+	desc := "Multiple Windows 4625 failed logon events were observed. Their cause is unverified."
+	if worstCount >= 10 {
+		title = fmt.Sprintf("Repeated failed logon events: %d for '%s'",
+			worstCount, worstAcct)
+		desc = fmt.Sprintf("Account '%s' received %d failed logons.", worstAcct, worstCount)
+	}
+	f := mkF(risk, title, desc, "T1110", map[string]any{
+		"event_id":          4625,
+		"when":              events[0].Time,
+		"time_semantics":    "one event in the aggregate; not the complete interval",
+		"total_failed":      len(events),
+		"worst_account":     worstAcct,
+		"worst_count":       worstCount,
+		"distinct_accounts": len(perAccount),
+		"sample_record_ids": sampleRecordIDs(events, 5),
+	})
+	if events[0].RecordID != 0 {
+		f.RawObservationID = fmt.Sprintf("Security:4625:%d", events[0].RecordID)
+	}
+	return &f
+}
+
+// newAccountFinding records one 4720 account-creation event.
+func newAccountFinding(e evt, name string) core.Finding {
+	f := mkF(core.RiskMedium,
+		fmt.Sprintf("New user account created: %s", name),
+		fmt.Sprintf("Account '%s' was created within the last 7 days.", name),
+		"T1136.001",
+		map[string]any{"event_id": 4720, "account": name, "when": e.Time})
+	if e.RecordID != 0 {
+		f.RawObservationID = fmt.Sprintf("Security:4720:%d", e.RecordID)
+	}
+	return f
 }
 
 // scanSecurityLog: brute force (4625), new accounts (4720),
@@ -218,41 +303,8 @@ func (s *Scanner) scanSecurityLog(ctx context.Context) ([]core.Finding, error) {
 	if err != nil {
 		failures = append(failures, fmt.Errorf("Security 4625: %w", err))
 	}
-	if len(events) >= 10 {
-		perAccount := map[string]int{}
-		for _, e := range events {
-			acct := dataOr(e, "TargetUserName")
-			if acct != "" && acct != "-" {
-				perAccount[acct]++
-			}
-		}
-		worstAcct, worstCount := "", 0
-		for a, c := range perAccount {
-			if c > worstCount {
-				worstAcct, worstCount = a, c
-			}
-		}
-		risk := core.RiskMedium
-		if len(events) >= 30 {
-			risk = core.RiskHigh
-		}
-		title := fmt.Sprintf("Repeated failed logon events: %d in 7 days", len(events))
-		desc := "Multiple Windows 4625 failed logon events were observed. Their cause is unverified."
-		if worstCount >= 10 {
-			title = fmt.Sprintf("Repeated failed logon events: %d for '%s'",
-				worstCount, worstAcct)
-			desc = fmt.Sprintf("Account '%s' received %d failed logons.", worstAcct, worstCount)
-		}
-		f := mkF(risk, title, desc, "T1110", map[string]any{
-			"event_id":          4625,
-			"when":              events[0].Time,
-			"time_semantics":    "one event in the aggregate; not the complete interval",
-			"total_failed":      len(events),
-			"worst_account":     worstAcct,
-			"worst_count":       worstCount,
-			"distinct_accounts": len(perAccount),
-		})
-		out = append(out, f)
+	if f := failedLogonFinding(events); f != nil {
+		out = append(out, *f)
 	}
 
 	// ---- New user accounts (4720) ----
@@ -265,11 +317,7 @@ func (s *Scanner) scanSecurityLog(ctx context.Context) ([]core.Finding, error) {
 		if name == "" || name == "-" {
 			continue
 		}
-		out = append(out, mkF(core.RiskMedium,
-			fmt.Sprintf("New user account created: %s", name),
-			fmt.Sprintf("Account '%s' was created within the last 7 days.", name),
-			"T1136.001",
-			map[string]any{"event_id": 4720, "account": name, "when": e.Time}))
+		out = append(out, newAccountFinding(e, name))
 	}
 
 	// ---- Local group membership changes (4732) ----

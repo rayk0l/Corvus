@@ -4,6 +4,7 @@
 package certstore
 
 import (
+	"crypto/sha1" // #nosec G505 -- certificate thumbprint identifier, not a security decision
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/rayk0l/corvus/internal/core"
@@ -68,7 +70,7 @@ func loadPEMCerts(dirs []string) []*x509.Certificate {
 // plus the rogue-CA baseline); nil when nothing found. An empty/nil
 // trusted set disables the rogue-CA check — it never flags everything.
 func auditCerts(certs []*x509.Certificate, now time.Time, trusted map[string]bool) []core.Finding {
-	var expired, weak, rogue []string
+	var expired, weak, rogue, rogueSHA256 []string
 	for _, c := range certs {
 		if (!c.NotAfter.IsZero() && c.NotAfter.Before(now)) ||
 			(!c.NotBefore.IsZero() && c.NotBefore.After(now)) {
@@ -86,6 +88,7 @@ func auditCerts(certs []*x509.Certificate, now time.Time, trusted map[string]boo
 			fp := sha256.Sum256(c.Raw)
 			if !trusted[hex.EncodeToString(fp[:])] {
 				rogue = append(rogue, c.Subject.String())
+				rogueSHA256 = append(rogueSHA256, hex.EncodeToString(fp[:]))
 			}
 		}
 	}
@@ -122,7 +125,10 @@ func auditCerts(certs []*x509.Certificate, now time.Time, trusted map[string]boo
 				len(rogue)))
 		f.Confidence = 60
 		f.MitreID = "T1553.004"
-		f.Details = map[string]any{"count": len(rogue), "sample": cappedSample(rogue)}
+		// Fingerprints align index-by-index with the subject sample so each
+		// listed root can be found again in the bundle.
+		f.Details = map[string]any{"count": len(rogue), "sample": cappedSample(rogue),
+			"sample_sha256": cappedSample(rogueSHA256)}
 		findings = append(findings, f)
 	}
 	return findings
@@ -133,4 +139,12 @@ func cappedSample(subjects []string) []string {
 		return subjects[:sampleCap]
 	}
 	return subjects
+}
+
+// thumbprintOf is the uppercase hex SHA-1 of a DER certificate, the
+// identifier Windows tools display. SHA-1 here is an identifier, not a
+// security decision.
+func thumbprintOf(der []byte) string {
+	sum := sha1.Sum(der)
+	return strings.ToUpper(hex.EncodeToString(sum[:]))
 }

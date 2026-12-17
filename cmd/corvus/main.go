@@ -339,20 +339,18 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "== %s ==\n", strings.ToUpper(scanner.Name()))
 		res := core.Run(ctx, scanner, cfg)
 		res.Required = moduleRequired(moduleSet, scanner.Name(), runtime.GOOS)
-		valid := make([]core.Finding, 0, len(res.Findings))
-		for _, finding := range res.Findings {
-			if validationErr := finding.Validate(); validationErr != nil {
-				res.Warnings = append(res.Warnings, validationErr.Error())
-				fmt.Fprintf(stdout, "  [!] invalid finding skipped: %v\n", validationErr)
-				continue
+		warningsBefore := len(res.Warnings)
+		if dropped := res.DropInvalidFindings(); dropped > 0 {
+			for _, warning := range res.Warnings[warningsBefore:] {
+				fmt.Fprintf(stdout, "  [!] invalid finding skipped: %s\n", warning)
 			}
-			finding.RecommendedActions = core.ActionsForFinding(finding)
-			valid = append(valid, finding)
-			allFindings = append(allFindings, finding)
-			console.finding(finding)
 		}
-		res.Findings = valid
-		res.FindingCount = len(valid)
+		valid := res.Findings
+		for i := range valid {
+			valid[i].RecommendedActions = core.ActionsForFinding(valid[i])
+			allFindings = append(allFindings, valid[i])
+			console.finding(valid[i])
+		}
 		if res.Err != nil {
 			if res.Status == core.StatusFailed {
 				console.error(fmt.Sprintf("%s: %v", res.Status, res.Err))

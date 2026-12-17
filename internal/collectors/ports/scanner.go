@@ -8,6 +8,7 @@ package ports
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/rayk0l/corvus/internal/collectorutil"
 	"github.com/rayk0l/corvus/internal/core"
@@ -90,13 +91,20 @@ func associatedPortFinding(port int, details map[string]any) core.Finding {
 }
 
 func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, error) {
+	snapshotStartedAt := time.Now().UTC()
 	conns, err := net.ConnectionsWithContext(ctx, "tcp")
 	if err != nil {
 		return nil, fmt.Errorf("enumerate listening TCP ports: %w", err)
 	}
+	observedAt := time.Now().UTC()
 
 	findings := make([]core.Finding, 0)
 	reported := make(map[int]bool)
+	emit := func(f core.Finding, observed collectorutil.ProcInfo, pid int32) {
+		stampListenerObservation(&f, observed, pid, snapshotStartedAt, observedAt,
+			fmt.Sprintf("port:%06d", len(findings)+1))
+		findings = append(findings, f)
+	}
 
 	for _, c := range conns {
 		if c.Status != "LISTEN" {
@@ -107,7 +115,11 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 			continue
 		}
 
-		proc := collectorutil.GetProcessInfo(c.Pid)
+		observed := collectorutil.LookupProcessInfo(ctx, c.Pid)
+		proc := observed
+		if proc.Name == "" {
+			proc.Name = "Unknown"
+		}
 		nameLower := lower(proc.Name)
 		bindAddr := fmt.Sprintf("%s:%d", c.Laddr.IP, port)
 
@@ -121,8 +133,7 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 		// ---- Check 1: listener on a port worth reviewing ----
 		if highRiskPorts[port] {
 			reported[port] = true
-			f := associatedPortFinding(port, mkDetails())
-			findings = append(findings, f)
+			emit(associatedPortFinding(port, mkDetails()), observed, c.Pid)
 			continue
 		}
 
@@ -137,14 +148,13 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 			f.Kind = "port.listener_review_list"
 			f.Details = mkDetails()
 			f.Remediation = fmt.Sprintf("Verify the owning process and purpose of the listener on port %d.", port)
-			findings = append(findings, f)
+			emit(f, observed, c.Pid)
 			continue
 		}
 
 		if desc, exposed := exposedServicePorts[port]; exposed && wideBind(c.Laddr.IP) {
 			reported[port] = true
-			f := wideBoundServiceFinding(desc, bindAddr, mkDetails())
-			findings = append(findings, f)
+			emit(wideBoundServiceFinding(desc, bindAddr, mkDetails()), observed, c.Pid)
 			continue
 		}
 
@@ -174,14 +184,33 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 			f.Details = mkDetails()
 			f.Kind = "port.user_path_listener"
 			f.Confidence = 55
-			f.Details["signature_trusted"] = sig.Trusted
-			f.Details["signature_revoked"] = sig.Revoked
+			if sig.NotAccessed != "" {
+				f.Details["signature_status"] = "not verified: " + sig.NotAccessed
+			} else {
+				f.Details["signature_trusted"] = sig.Trusted
+				f.Details["signature_revoked"] = sig.Revoked
+			}
 			f.MitreID = "T1571"
 			f.Remediation = fmt.Sprintf("Investigate '%s' on port %d.", proc.Name, port)
-			findings = append(findings, f)
+			emit(f, observed, c.Pid)
 		}
 	}
 	return findings, nil
+}
+
+// stampListenerObservation adds the canonical observation fields network
+// findings already carry. observed_at is the socket-table snapshot time, not
+// when the listener started. Process identity binding follows
+// collectorutil.StampProcessIdentity.
+func stampListenerObservation(f *core.Finding, proc collectorutil.ProcInfo, pid int32, snapshotStartedAt, observedAt time.Time, rawID string) {
+	observed := observedAt.UTC()
+	f.ObservedAt = &observed
+	f.RawObservationID = rawID
+	if f.Details == nil {
+		f.Details = map[string]any{}
+	}
+	f.Details["time_semantics"] = "listening-socket table snapshot time; not the listener start time"
+	collectorutil.StampProcessIdentity(f, proc, pid, snapshotStartedAt)
 }
 
 func wideBind(ip string) bool {

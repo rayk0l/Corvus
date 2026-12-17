@@ -140,9 +140,34 @@ func NewFinding(module string, risk RiskLevel, title, description string) Findin
 	}
 }
 
-// Validate reports whether the finding carries the minimum required fields,
-// mirroring the legacy module contract (module, risk, title, description).
+// Validate reports whether the finding meets the current producer contract:
+// the shape checks of ValidateShape, plus a source locator (HasSourceLocator)
+// for every class that may affect the threat assessment.
 func (f Finding) Validate() error {
+	missing := f.shapeProblems()
+	// A finding allowed to move the verdict must be traceable to its source;
+	// otherwise a responder cannot verify the evidence the verdict rests on.
+	if f.EvidenceClass.AffectsThreatAssessment() && !f.HasSourceLocator() {
+		missing = append(missing, fmt.Sprintf("source locator required for %s", f.EvidenceClass))
+	}
+	return validationError(missing)
+}
+
+// ValidateShape checks the field and identity shape only, without the source
+// locator rule. It exists for reading reports produced before that rule
+// (schema 3.1 baseline inputs); scanner output must pass Validate.
+func (f Finding) ValidateShape() error {
+	return validationError(f.shapeProblems())
+}
+
+func validationError(missing []string) error {
+	if len(missing) > 0 {
+		return fmt.Errorf("invalid finding: missing/invalid %s", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+func (f Finding) shapeProblems() []string {
 	var missing []string
 	if f.Module == "" {
 		missing = append(missing, "module")
@@ -177,8 +202,5 @@ func (f Finding) Validate() error {
 	if f.ProcessStartTime != nil && f.ObservedAt != nil && f.ProcessStartTime.After(*f.ObservedAt) {
 		missing = append(missing, "process_start_time is after observed_at")
 	}
-	if len(missing) > 0 {
-		return fmt.Errorf("invalid finding: missing/invalid %s", strings.Join(missing, ", "))
-	}
-	return nil
+	return missing
 }

@@ -117,6 +117,38 @@ type Result struct {
 	Err                          error             `json:"-"`
 }
 
+// DropInvalidFindings removes findings that fail Validate, records why in
+// Warnings, and returns how many were dropped. Dropped evidence is a coverage
+// gap: a successful collector becomes partial, and a partial collector can no
+// longer claim sufficient assessment coverage. Failed, unsupported and
+// skipped results keep their status.
+func (r *Result) DropInvalidFindings() int {
+	valid := make([]Finding, 0, len(r.Findings))
+	dropped := 0
+	for _, finding := range r.Findings {
+		if err := finding.Validate(); err != nil {
+			r.Warnings = append(r.Warnings, err.Error())
+			dropped++
+			continue
+		}
+		valid = append(valid, finding)
+	}
+	r.Findings = valid
+	r.FindingCount = len(valid)
+	if dropped == 0 {
+		return 0
+	}
+	switch r.Status {
+	case StatusSuccess, StatusPartial:
+		gap := NewPartialCoverageError(false, "%d invalid finding(s) dropped by validation", dropped)
+		r.Status = StatusPartial
+		r.AssessmentCoverageSufficient = false
+		r.Err = errors.Join(r.Err, gap)
+		r.Error = r.Err.Error()
+	}
+	return dropped
+}
+
 type resultJSON Result
 
 func (r Result) MarshalJSON() ([]byte, error) {

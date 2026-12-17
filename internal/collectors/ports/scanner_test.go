@@ -3,7 +3,9 @@ package ports
 import (
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/rayk0l/corvus/internal/collectorutil"
 	"github.com/rayk0l/corvus/internal/core"
 )
 
@@ -70,5 +72,46 @@ func TestAssociatedPortFindingDoesNotClaimBackdoorOrRecommendTermination(t *test
 		if strings.Contains(text, forbidden) {
 			t.Errorf("port association contains %q: %s", forbidden, text)
 		}
+	}
+}
+
+func TestListenerObservationBindsProcessIdentityOnlyWhenStartPrecedesSnapshot(t *testing.T) {
+	snapshot := time.Date(2026, 12, 17, 9, 0, 0, 0, time.UTC)
+	observed := snapshot.Add(50 * time.Millisecond)
+	before := snapshot.Add(-time.Hour)
+	after := snapshot.Add(time.Second)
+
+	bound := associatedPortFinding(4444, map[string]any{"port": 4444})
+	stampListenerObservation(&bound, collectorutil.ProcInfo{PID: 42, Name: "svc.exe", Exe: `C:\svc.exe`, StartTime: &before},
+		42, snapshot, observed, "port:000001")
+	if bound.ProcessID == nil || *bound.ProcessID != 42 || bound.ProcessStartTime == nil || !bound.ProcessStartTime.Equal(before) ||
+		bound.ExecutablePath != `C:\svc.exe` || bound.ObservedAt == nil || !bound.ObservedAt.Equal(observed) ||
+		bound.RawObservationID != "port:000001" || len(bound.ProcessMetadataUnavailable) != 0 {
+		t.Fatalf("bound listener = %+v", bound)
+	}
+	if err := bound.Validate(); err != nil {
+		t.Fatal(err)
+	}
+
+	// A process that started after the snapshot may be a reused PID.
+	reused := associatedPortFinding(4444, nil)
+	stampListenerObservation(&reused, collectorutil.ProcInfo{PID: 42, Name: "other.exe", StartTime: &after},
+		42, snapshot, observed, "port:000002")
+	if reused.ProcessStartTime != nil || reused.ExecutablePath != "" || reused.ProcessName != "" ||
+		len(reused.ProcessMetadataUnavailable) != 1 || reused.ProcessMetadataUnavailable[0] != "process_identity" {
+		t.Fatalf("reused PID listener = %+v", reused)
+	}
+
+	noStart := associatedPortFinding(4444, nil)
+	stampListenerObservation(&noStart, collectorutil.ProcInfo{PID: 42, Name: "svc.exe", ProcessMetadataUnavailable: []string{"process_start_time"}},
+		42, snapshot, observed, "port:000003")
+	if noStart.ProcessStartTime != nil || len(noStart.ProcessMetadataUnavailable) != 1 || noStart.ProcessMetadataUnavailable[0] != "process_start_time" {
+		t.Fatalf("missing start time listener = %+v", noStart)
+	}
+
+	noPID := associatedPortFinding(4444, nil)
+	stampListenerObservation(&noPID, collectorutil.ProcInfo{}, 0, snapshot, observed, "port:000004")
+	if noPID.ProcessID != nil || noPID.Validate() != nil {
+		t.Fatalf("pid 0 listener = %+v err=%v", noPID, noPID.Validate())
 	}
 }

@@ -106,3 +106,35 @@ func indexOf(h, n string) int {
 }
 
 var _ = core.RiskInfo
+
+func TestHistoryFindingLocatesFirstMatchingLine(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows profile fixture")
+	}
+	home := t.TempDir()
+	dir := filepath.Join(home, "AppData", "Roaming", "Microsoft", "Windows", "PowerShell", "PSReadLine")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "ConsoleHost_history.txt")
+	// Line numbers count raw lines, blank ones included, so an editor jumps to the match.
+	content := "Get-Process\r\n\r\nGet-ChildItem\r\npowershell -enc QUJDREVGR0hJSktMTQ==\r\npowershell -enc QUJDREVGR0hJSktMTQ==\r\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &core.Config{UserProfiles: []core.UserProfile{{Path: home, Accessible: true}}}
+	findings, err := New().Scan(t.Context(), cfg)
+	if err != nil || len(findings) == 0 {
+		t.Fatalf("findings=%+v err=%v", findings, err)
+	}
+	f := findings[0]
+	if got, _ := f.Details[core.LocatorPath].(string); got != path {
+		t.Fatalf("path = %q, want %q", got, path)
+	}
+	if got, _ := f.Details["line"].(int); got != 4 {
+		t.Fatalf("line = %v, want 4", f.Details["line"])
+	}
+	if got, _ := f.Details["occurrences"].(int); got != 2 {
+		t.Fatalf("occurrences = %v", f.Details["occurrences"])
+	}
+}

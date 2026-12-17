@@ -11,7 +11,9 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/rayk0l/corvus/internal/collectorutil"
 	"github.com/rayk0l/corvus/internal/core"
 )
 
@@ -54,9 +56,10 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 	}
 
 	type hit struct {
-		name  string
-		count int
-		pid   int
+		name   string
+		count  int
+		pid    int
+		seenAt time.Time // when this PID's maps were read
 	}
 	hits := map[int]*hit{} // keyed by pid of first sighting
 	order := []int{}
@@ -76,6 +79,7 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 			continue // vanished or no permission — tolerated
 		}
 		name := commName(pid)
+		seenAt := time.Now().UTC()
 		for _, r := range ParseProcMaps(string(data)) {
 			if !AnonRWX(r) {
 				continue
@@ -84,7 +88,7 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 				continue
 			}
 			if _, dup := hits[pid]; !dup {
-				hits[pid] = &hit{name: name, pid: pid}
+				hits[pid] = &hit{name: name, pid: pid, seenAt: seenAt}
 				order = append(order, pid)
 			}
 			hits[pid].count++
@@ -135,6 +139,12 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 		}
 		f.MitreID = "T1055"
 		f.Remediation = "Investigate the process origin; capture memory forensics if unauthorized."
+		// Canonical identity names the first PID of the group; the others
+		// stay in additional_pids.
+		first := hits[g.pids[0]]
+		f.ObservedAt = &first.seenAt
+		f.Details["time_semantics"] = "time /proc/<pid>/maps was read for the first listed PID"
+		collectorutil.StampProcessIdentity(&f, collectorutil.LookupProcessInfo(ctx, int32(first.pid)), int32(first.pid), first.seenAt)
 		findings = append(findings, f)
 	}
 

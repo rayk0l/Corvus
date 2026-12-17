@@ -147,6 +147,8 @@ func historyFiles(cfg *core.Config) ([]string, error) {
 type patternHit struct {
 	count int
 	line  string // first matching line sample
+	path  string // history file holding the first match
+	lineN int    // 1-based line number of the first match in path
 }
 
 func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, error) {
@@ -190,12 +192,11 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 			for pi, pat := range patterns {
 				if pat.re.MatchString(line) {
 					if hits[pi] == nil {
-						hits[pi] = &patternHit{count: 0, line: line}
+						hits[pi] = &patternHit{count: 0, line: line, path: fpath, lineN: i + 1}
 					}
 					hits[pi].count++
 					break // strongest listed match wins per line
 				}
-				_ = i
 			}
 		}
 	}
@@ -224,6 +225,9 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 		f.Details = map[string]any{
 			"occurrences": h.count,
 			"pattern":     pat.desc,
+			// Locator of the first matching line; occurrences may span files.
+			core.LocatorPath: h.path,
+			"line":           h.lineN,
 		}
 		if cfg.IncludeSensitive {
 			f.Description += " Sample: " + truncate(h.line, 200)
