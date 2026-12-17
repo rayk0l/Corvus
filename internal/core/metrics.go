@@ -34,6 +34,14 @@ type FileScanMetrics struct {
 	BytesStringScanned int64 `json:"bytes_string_scanned"`
 	BytesYARAScanned   int64 `json:"bytes_yara_scanned"`
 
+	// Hash list entries that were read but cannot match: SHA-1 digests (the
+	// scanner computes SHA-256 only) and malformed lines. A non-empty load
+	// error means the list exists but was not read; zero loaded indicators
+	// then reflect a content failure, not an empty list.
+	HashIndicatorsRejectedSHA1    int    `json:"hash_indicators_rejected_sha1"`
+	HashIndicatorsRejectedInvalid int    `json:"hash_indicators_rejected_invalid"`
+	HashIndicatorsLoadError       string `json:"hash_indicators_load_error,omitempty"`
+
 	HashIndicatorsLoaded   int            `json:"hash_indicators_loaded"`
 	StringSignaturesLoaded int            `json:"string_signatures_loaded"`
 	YARABuildAvailable     bool           `json:"yara_build_available"`

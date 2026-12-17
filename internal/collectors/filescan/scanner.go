@@ -319,9 +319,10 @@ func (s *Scanner) ScanWithMetrics(ctx context.Context, cfg *core.Config) ([]core
 		wintrust.SetRevokedListPath("")
 		_, yaraStatus = loadYaraEngine(ctx, "", cfg.EnableCommunityYARA, cfg.YARAExecutableSHA256)
 	}
+	hashIOCs := collectorutil.LoadHashIOCFile(cfg.SigpackDir, filepath.Join("tp", "bad_hashes.txt"))
 	st := &scanState{
 		ctx:          ctx,
-		badHashes:    collectorutil.LoadIOCFile(cfg.SigpackDir, filepath.Join("tp", "bad_hashes.txt")),
+		badHashes:    hashIOCs.SHA256,
 		engine:       loadSignatures(cfg.SigpackDir),
 		yara:         yara,
 		metrics:      metrics,
@@ -333,6 +334,9 @@ func (s *Scanner) ScanWithMetrics(ctx context.Context, cfg *core.Config) ([]core
 	}
 	metrics.ContentLoadSeconds = time.Since(contentStarted).Seconds()
 	metrics.HashIndicatorsLoaded = len(st.badHashes)
+	metrics.HashIndicatorsRejectedSHA1 = hashIOCs.RejectedSHA1
+	metrics.HashIndicatorsRejectedInvalid = hashIOCs.RejectedInvalid
+	metrics.HashIndicatorsLoadError = hashIOCs.LoadError
 	metrics.StringSignaturesLoaded = st.engine.count()
 	metrics.YARABuildAvailable = yaraStatus.BuildAvailable
 	metrics.YARAEnabled = yaraStatus.Enabled
@@ -349,6 +353,13 @@ func (s *Scanner) ScanWithMetrics(ctx context.Context, cfg *core.Config) ([]core
 	metrics.YARACumulativeSeconds = yaraStatus.Duration.Seconds()
 	if len(st.badHashes) > 0 {
 		fmt.Printf("  [i] %d bad hashes loaded\n", len(st.badHashes))
+	}
+	if hashIOCs.RejectedSHA1 > 0 || hashIOCs.RejectedInvalid > 0 {
+		fmt.Printf("  [!] %d hash indicator(s) cannot match: %d SHA-1 (only SHA-256 is computed), %d malformed\n",
+			hashIOCs.RejectedSHA1+hashIOCs.RejectedInvalid, hashIOCs.RejectedSHA1, hashIOCs.RejectedInvalid)
+	}
+	if hashIOCs.LoadError != "" {
+		fmt.Printf("  [!] hash IOC list could not be read: %s\n", hashIOCs.LoadError)
 	}
 	fmt.Printf("  [i] %d string signatures loaded\n", st.engine.count())
 	if metrics.YARAEnabled {

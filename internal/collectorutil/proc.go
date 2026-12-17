@@ -4,6 +4,8 @@ package collectorutil
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"net"
 	"os"
 	"sort"
@@ -130,11 +132,73 @@ func LoadIOCFile(baseDir, relPath string) map[string]bool {
 		return set
 	}
 	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
+		if entry := iocEntry(line); entry != "" {
+			set[entry] = true
 		}
-		set[strings.ToLower(line)] = true
 	}
 	return set
+}
+
+// iocEntry returns the normalized indicator on one IOC-file line, or "" for
+// a blank or comment-only line. Everything from the first '#' is a comment,
+// so "value # source note" yields "value". No supported indicator type
+// (IP, domain, hex digest, fingerprint) contains '#'.
+func iocEntry(line string) string {
+	if i := strings.IndexByte(line, '#'); i >= 0 {
+		line = line[:i]
+	}
+	return strings.ToLower(strings.TrimSpace(line))
+}
+
+// HashIOCSet is the result of loading a file-hash IOC list. Only SHA-256
+// digests can be compared with what the file scanner computes; every other
+// non-comment line is counted by reason instead of being kept as a key that
+// can never match, so the report can show how much of the list is usable.
+type HashIOCSet struct {
+	SHA256          map[string]bool
+	RejectedSHA1    int    // 40-hex entries: valid SHA-1, not computed by the scanner
+	RejectedInvalid int    // anything that is not a 40- or 64-hex digest
+	LoadError       string // set when the file exists but could not be read
+}
+
+// LoadHashIOCFile loads a hash IOC list. A missing file is an empty set
+// with no error, as for LoadIOCFile; any other read failure is reported in
+// LoadError so that an unreadable list is not mistaken for an empty one.
+func LoadHashIOCFile(baseDir, relPath string) HashIOCSet {
+	out := HashIOCSet{SHA256: make(map[string]bool)}
+	if baseDir == "" {
+		return out
+	}
+	data, err := os.ReadFile(baseDir + string(os.PathSeparator) + relPath)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			out.LoadError = err.Error()
+		}
+		return out
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		entry := iocEntry(line)
+		if entry == "" {
+			continue
+		}
+		switch {
+		case len(entry) == 64 && isLowerHex(entry):
+			out.SHA256[entry] = true
+		case len(entry) == 40 && isLowerHex(entry):
+			out.RejectedSHA1++
+		default:
+			out.RejectedInvalid++
+		}
+	}
+	return out
+}
+
+func isLowerHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }

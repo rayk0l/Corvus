@@ -207,3 +207,39 @@ func TestUpdateSanitizesContaminatedHostWhenAllFeedsFail(t *testing.T) {
 		t.Fatalf("contaminated shared host survived failed update:\n%s", out)
 	}
 }
+
+func TestSanitizeRejectsSharedHostsButKeepsTenantSubdomains(t *testing.T) {
+	in := map[string]bool{
+		"docs.google.com":                   true,
+		"GitHub.com":                        true, // case-insensitive
+		" onedrive.live.com ":               true, // whitespace-insensitive
+		"pastebin.com":                      true,
+		"evil-tenant.blob.core.windows.net": true,
+		"bad-bucket.s3.amazonaws.com":       true,
+		"c2.eastus.cloudapp.azure.com":      true,
+		"d3abcdefgh.cloudfront.net":         true,
+		"docs.google.com.attacker.example":  true, // lookalike, not the shared host
+		"github.com-login.attacker.example": true,
+	}
+	got := sanitizeIOCEntries("bad_domains.txt", in)
+	for _, rejected := range []string{"docs.google.com", "GitHub.com", " onedrive.live.com ", "pastebin.com"} {
+		if got[rejected] {
+			t.Errorf("shared platform host %q survived sanitization", rejected)
+		}
+	}
+	for _, kept := range []string{
+		"evil-tenant.blob.core.windows.net",
+		"bad-bucket.s3.amazonaws.com",
+		"c2.eastus.cloudapp.azure.com",
+		"d3abcdefgh.cloudfront.net",
+		"docs.google.com.attacker.example",
+		"github.com-login.attacker.example",
+	} {
+		if !got[kept] {
+			t.Errorf("tenant or lookalike indicator %q was removed; exclusion must be exact-match only", kept)
+		}
+	}
+	if other := sanitizeIOCEntries("bad_ips.txt", map[string]bool{"github.com": true}); !other["github.com"] {
+		t.Error("domain exclusions must not apply to other target files")
+	}
+}

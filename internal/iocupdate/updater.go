@@ -42,9 +42,54 @@ type summary struct {
 	YARA    yaraSummary
 }
 
+// rejectedIOCEntries lists values that must never be kept in a target file,
+// whatever feed supplied them.
+//
+// For bad_domains.txt these are shared multi-tenant platform hostnames. A
+// feed lists them because a malicious URL was hosted somewhere under the
+// path (a Google Doc, a GitHub release, a OneDrive share), but a domain IOC
+// is matched against hostnames only, e.g. in the DNS client cache. On these
+// hosts the hostname alone cannot separate the malicious object from the
+// everyday benign use of the same service, so the entry produces findings
+// on nearly every host and carries no evidence.
+//
+// Matching is exact on purpose. Tenant-scoped names under the same provider
+// (bucket.s3.amazonaws.com, name.cloudapp.azure.com,
+// account.blob.core.windows.net, dXXXX.cloudfront.net) identify a single
+// customer resource and remain valid IOCs, so no suffix rule is applied.
+// The list is curated, not a top-sites import: popular sites do get
+// compromised, and a popularity cut would silently drop real indicators.
 var rejectedIOCEntries = map[string]map[string]bool{
 	"bad_domains.txt": {
-		"raw.githubusercontent.com": true,
+		// Google
+		"google.com":                     true,
+		"www.google.com":                 true,
+		"docs.google.com":                true,
+		"drive.google.com":               true,
+		"sites.google.com":               true,
+		"storage.googleapis.com":         true,
+		"firebasestorage.googleapis.com": true,
+		// Microsoft
+		"microsoft.com":             true,
+		"www.microsoft.com":         true,
+		"login.microsoftonline.com": true,
+		"onedrive.live.com":         true,
+		"1drv.ms":                   true,
+		// GitHub
+		"github.com":                           true,
+		"codeload.github.com":                  true,
+		"raw.githubusercontent.com":            true,
+		"gist.githubusercontent.com":           true,
+		"media.githubusercontent.com":          true,
+		"objects.githubusercontent.com":        true,
+		"release-assets.githubusercontent.com": true,
+		// File and paste sharing front doors
+		"dropbox.com":               true,
+		"www.dropbox.com":           true,
+		"dl.dropboxusercontent.com": true,
+		"pastebin.com":              true,
+		"cdn.discordapp.com":        true,
+		"api.telegram.org":          true,
 	},
 }
 

@@ -3,7 +3,7 @@
 # Type: Malicious Domains
 # Updated: 2026-08-24T03:28:15
 # Sources: URLhaus + OpenPhish + ThreatFox Domains + Phishing Army + threatview.io Domains + manual
-# Count: 829732 entries
+# Count: 829718 entries
 # ============================================================
 
 # Known Malicious Domains
@@ -179289,7 +179289,6 @@ codelabsweb.com
 codelaura.com
 codelimd.com
 codelinkinfotech.com
-codeload.github.com
 codelyaq.info
 codelyat.info
 codeman.games
@@ -228583,7 +228582,6 @@ docs.electros-painting.us
 docs.exitdriving.school
 docs.getodin.com
 docs.goog1e.com.spreadsheets.d.1ipevana4hglaeksstshboujdk.zhblz.com
-docs.google.com
 docs.google.com.spreadsheets.d.1ip6eeakdebmwteh36vana4hu-glaeksstsht-boujdk.zhblz.com
 docs.hashtopoils.org
 docs.junlim.org
@@ -234800,7 +234798,6 @@ drive-workg.net
 drive-zoom.com
 drive.deenpel.com
 drive.easyboxsync.com
-drive.google.com
 drive.google.mngadd.com
 drive.google.secureapp.tools
 drive.google.verify-drive.com
@@ -280165,7 +280162,6 @@ firebasebackups.com
 firebasedata.click
 firebasesafer.top
 firebasestatic.com
-firebasestorage.googleapis.com
 firebasetechio.digital
 firebinghi.cyou
 firebird-skydiving.de
@@ -307916,7 +307912,6 @@ gissasmeseyaeaew.xyz
 gisscmcqwocuoywc.xyz
 gissllc.com
 gissyammgioacgai.xyz
-gist.githubusercontent.com
 gist.justgame.top
 gistalco.shop
 gistbox.com
@@ -308299,7 +308294,6 @@ github.bileizhen.top
 github.bjjem.com
 github.ciberseguridad-eia.xyz
 github.cloudplatform-single-spa.io
-github.com
 github.gitextensions.org
 github.githubassets.net
 github.guiro.pesca.jordiololab.com
@@ -440334,7 +440328,6 @@ media.cloud839v3.cyou
 media.cpanel.staging.axile.su
 media.facebook-login-auth.xyz
 media.github.xiaomo-station.top
-media.githubusercontent.com
 media.hantangcapital.com
 media.hyperfilevault2.mom
 media.jessepatrick.com
@@ -502716,7 +502709,6 @@ onedrive.comnom.workers.dev
 onedrive.inv-form-upfrontconsult.upfrontconsult.net
 onedrive.inv.letter-nippt.usbc.co.in
 onedrive.lidoustoo.click
-onedrive.live.com
 onedrive.mrlexconsultoria.com
 onedrive.ms-resolution-center.com
 onedrive.syncn.cfd
@@ -519927,7 +519919,6 @@ paste.monster
 paste518.cyou
 pasteavk.click
 pastebin.ai
-pastebin.com
 pastebin.lol
 pastebomb.campbellserver.com
 pastecode.dev
@@ -585587,7 +585578,6 @@ releaget.polosmith.com
 releahide.moharadev.com
 releaidrol.rest
 releapico.shop
-release-assets.githubusercontent.com
 release-driver.online
 release-drivers.online
 release-notes.us
@@ -627310,7 +627300,6 @@ sites-phantom.com
 sites-trezbridge-eng.wixstudio.com
 sites-trezbridge.zapier.app
 sites.dmg-tech.com
-sites.google.com
 sitesalmon.multiplexplay.com
 sitesarj.com
 sitescalar.click
@@ -651284,7 +651273,6 @@ storage.chemgroupus.co
 storage.coop.ch.applicatlon.com
 storage.faultless-security.ru
 storage.givescash.com
-storage.googleapis.com
 storage.heo3x.net
 storage.messager.my
 storage.microsoft-account-security.com
@@ -778483,7 +778471,6 @@ www.drogerienaturas.pl
 www.drogerienaturas.sbs
 www.drogerienaturashop.sbs
 www.dronespray.cl
-www.dropbox.com
 www.droppingjulzz.com
 www.drpaulocatalao.com.br
 www.drpcapital.com
