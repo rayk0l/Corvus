@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/rayk0l/corvus/internal/core"
+	"github.com/rayk0l/corvus/internal/pathguard"
 	"golang.org/x/sys/windows/registry"
 	regparser "www.velocidex.com/golang/regparser"
 )
@@ -51,6 +52,9 @@ func OpenHive(profile core.UserProfile) (h *Hive, err error) {
 	}
 	if profile.HivePath == "" {
 		return nil, errors.New("NTUSER.DAT path unavailable")
+	}
+	if err := pathguard.Check(profile.HivePath); err != nil {
+		return nil, err
 	}
 	h.file, err = os.Open(profile.HivePath)
 	if err != nil {

@@ -15,8 +15,13 @@ import (
 	"strings"
 
 	"github.com/rayk0l/corvus/internal/core"
+	"github.com/rayk0l/corvus/internal/pathguard"
 	"github.com/rayk0l/corvus/internal/wintrust"
 )
+
+// checkServiceSignature is a seam so tests can prove a rejected binary path
+// never reaches signature verification.
+var checkServiceSignature = wintrust.CheckFileSignature
 
 const moduleName = "service_scanner"
 
@@ -151,6 +156,13 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 		if svc.PathName == "" {
 			continue
 		}
+		// Service configuration is attacker-controllable: decide whether the
+		// binary path may be opened before any filesystem access.
+		bin := extractBinaryPath(svc.PathName)
+		pathAccess := ""
+		if reason := pathguard.Reason(pathguard.Check(bin)); pathguard.Remote(reason) {
+			pathAccess = reason
+		}
 		// ---- Check 1: suspicious command patterns ----
 		for _, p := range suspiciousCmdPatterns {
 			if p.re.MatchString(svc.PathName) {
@@ -164,6 +176,9 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 					"binary_path": truncate(extractBinaryPath(svc.PathName), 300), "pattern": p.desc,
 					"state": svc.State, "start_mode": svc.StartMode,
 				}
+				if pathAccess != "" {
+					f.Details["binary_path_access"] = pathAccess
+				}
 				if cfg.IncludeSensitive {
 					f.Details["command_line"] = truncate(svc.PathName, 500)
 				}
@@ -175,11 +190,28 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 		}
 
 		// ---- Check 2: binary in user-writable location ----
-		bin := extractBinaryPath(svc.PathName)
 		if !userWritable(bin) {
 			continue
 		}
-		sig := wintrust.CheckFileSignature(bin)
+		if pathAccess != "" {
+			// The path was not opened, so neither its location type nor its
+			// signature is established; report only what the configuration shows.
+			f := core.NewFinding(moduleName, core.RiskMedium,
+				fmt.Sprintf("Service binary path not verified locally: %s", display),
+				fmt.Sprintf("Service configuration references %s. Corvus did not access it (%s), so its signature was not verified.",
+					truncate(bin, 200), pathAccess))
+			f.Confidence = 55
+			f.EvidenceClass = core.EvidenceAnomaly
+			f.Details = map[string]any{
+				"service": svc.Name, "path": truncate(bin, 300),
+				"binary_path_access": pathAccess, "state": svc.State,
+			}
+			f.MitreID = "T1543.003"
+			f.Remediation = "Preserve the service configuration, then verify the referenced location, its owner, and administrator intent from a separate, controlled system."
+			findings = append(findings, f)
+			continue
+		}
+		sig := checkServiceSignature(bin)
 		if sig.Trusted {
 			continue // trusted vendor living in a weird spot — fine
 		}

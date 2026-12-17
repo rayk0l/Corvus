@@ -661,6 +661,12 @@ func TestObserveSignatureFacts(t *testing.T) {
 			},
 		},
 		{
+			name:        "network path is not opened for verification",
+			result:      wintrust.Result{NotAccessed: "network path, not accessed"},
+			wantStatus:  "not verified: network path, not accessed",
+			wantFinding: true,
+		},
+		{
 			name:        "zero result remains ambiguous",
 			result:      wintrust.Result{},
 			wantStatus:  "unsigned or verification unavailable",

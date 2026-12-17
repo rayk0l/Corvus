@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/rayk0l/corvus/internal/core"
+	"github.com/rayk0l/corvus/internal/pathguard"
 	"github.com/rayk0l/corvus/internal/profiles"
 
 	"golang.org/x/sys/windows/registry"
@@ -178,6 +179,11 @@ func collectStartup(dir string, entries *[]rawEntry, failures *[]error) bool {
 			continue
 		}
 		path := filepath.Join(dir, item.Name())
+		// A startup entry can be a symlink to a network share; never follow it.
+		if err := pathguard.Check(path); err != nil {
+			*failures = append(*failures, fmt.Errorf("startup file %s: %w", path, err))
+			continue
+		}
 		file, err := os.Open(path)
 		if err != nil {
 			*failures = append(*failures, fmt.Errorf("startup file %s: %w", path, err))

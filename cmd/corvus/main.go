@@ -253,7 +253,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		cfg.UserProfiles = inventory
 		scope.Profiles.Discovered = len(inventory)
 		scope.Hives.Discovered = len(inventory)
+		notAccessed := 0
 		for _, profile := range inventory {
+			if profile.PathNotAccessed != "" {
+				notAccessed++
+			}
 			if profile.NotPresent {
 				scope.Profiles.NotPresent++
 				scope.Hives.NotPresent++
@@ -270,6 +274,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		if inventoryErr != nil || scope.Profiles.Attempted == 0 || scope.Profiles.Unavailable > 0 || scope.Hives.Unavailable > 0 {
 			message := fmt.Sprintf("profile inventory incomplete: profiles=%d attempted=%d not_present=%d inaccessible=%d hives_inaccessible=%d", len(inventory), scope.Profiles.Attempted, scope.Profiles.NotPresent, scope.Profiles.Unavailable, scope.Hives.Unavailable)
+			if notAccessed > 0 {
+				message += fmt.Sprintf("; profile paths not accessed (network, device or unverified local path)=%d", notAccessed)
+			}
 			if inventoryErr != nil {
 				message += "; " + inventoryErr.Error()
 			}

@@ -180,3 +180,28 @@ func TestSignerThumbprintBasics(t *testing.T) {
 		t.Errorf("unsigned file must have empty thumbprint, got %q", tp)
 	}
 }
+
+func TestNetworkPathsAreNotOpened(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("windows-only")
+	}
+	for _, p := range []string{
+		`\\corvus-test-host.invalid\share\agent.exe`,
+		`\\?\UNC\corvus-test-host.invalid\share\agent.exe`,
+		`\\corvus-test-host.invalid@SSL\DavWWWRoot\agent.exe`,
+	} {
+		res := CheckFileSignature(p)
+		if res.NotAccessed == "" || res.Signed || res.Trusted || res.Revoked {
+			t.Errorf("%s must be refused without a signature verdict, got %+v", p, res)
+		}
+		if cn := SignerCommonName(p); cn != "" {
+			t.Errorf("%s signer CN must be empty, got %q", p, cn)
+		}
+		if tp := SignerThumbprint(p); tp != "" {
+			t.Errorf("%s thumbprint must be empty, got %q", p, tp)
+		}
+	}
+	if res := CheckFileSignature(`C:\Windows\System32\svchost.exe`); res.NotAccessed != "" {
+		t.Errorf("local system binary must still be verified, got %+v", res)
+	}
+}

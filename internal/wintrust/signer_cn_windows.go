@@ -18,6 +18,8 @@ import (
 	"runtime"
 	"syscall"
 	"unsafe"
+
+	"github.com/rayk0l/corvus/internal/pathguard"
 )
 
 const (
@@ -93,6 +95,9 @@ func (sc signerContext) release() {
 func openEmbeddedSigner(path string) (signerContext, bool) {
 	var sc signerContext
 	var encType, contentType, formatType uint32
+	if pathguard.Check(path) != nil {
+		return sc, false
+	}
 
 	pw := utf16Ptr(path)
 	r, _, _ := procCryptQueryObject.Call(

@@ -21,6 +21,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/rayk0l/corvus/internal/core"
+	"github.com/rayk0l/corvus/internal/pathguard"
 	"github.com/rayk0l/corvus/internal/wintrust"
 )
 
@@ -282,18 +283,45 @@ func binKey(command string) string {
 	return strings.TrimSuffix(c, filepath.Ext(c)) + ".exe"
 }
 
+// Seams so tests can prove a rejected command path never reaches the
+// filesystem or WinVerifyTrust.
+var (
+	statTaskBinary     = os.Stat
+	checkTaskSignature = wintrust.CheckFileSignature
+)
+
+func taskCommandPath(command string) string {
+	return strings.Trim(strings.TrimSpace(command), `"'`)
+}
+
+// commandPathAccess returns the path-guard reason when a task command names
+// a network, device or unverifiable path, and "" for local paths and bare
+// command names. Task XML is attacker-controllable, so the command path is
+// checked before any filesystem call.
+func commandPathAccess(command string) string {
+	reason := pathguard.Reason(pathguard.Check(taskCommandPath(command)))
+	if pathguard.Remote(reason) {
+		return reason
+	}
+	return ""
+}
+
 // trustedBinary reports whether the payload verifies against a trusted root.
-// LOLBins excluded by design — OS interpreters are always signed.
+// LOLBins excluded by design — OS interpreters are always signed. A command
+// path the path guard rejects is never opened and is never trusted.
 func trustedBinary(command string) bool {
 	key := binKey(command)
 	if lolbins[key] {
 		return false
 	}
-	clean := strings.Trim(command, `"'`)
-	if fi, err := os.Stat(clean); err != nil || fi.IsDir() {
+	clean := taskCommandPath(command)
+	if pathguard.Check(clean) != nil {
 		return false
 	}
-	return wintrust.CheckFileSignature(clean).Trusted
+	if fi, err := statTaskBinary(clean); err != nil || fi.IsDir() {
+		return false
+	}
+	return checkTaskSignature(clean).Trusted
 }
 
 func systemPowerShellCommand(command string) bool {
@@ -315,6 +343,7 @@ func analyse(t *parsedTask, sensitive ...bool) []core.Finding {
 		}
 		key := binKey(act.Command)
 		isLolbin := lolbins[key]
+		pathAccess := commandPathAccess(act.Command)
 
 		var matched []string
 		for _, p := range suspiciousArgs {
@@ -370,6 +399,9 @@ func analyse(t *parsedTask, sensitive ...bool) []core.Finding {
 			"hidden":  t.hidden, "elevated": t.elevated,
 			"matched_patterns": matched,
 			"author":           t.author,
+		}
+		if pathAccess != "" {
+			f.Details["command_path_access"] = pathAccess
 		}
 		if includeSensitive {
 			f.Details["arguments"] = truncate(act.Arguments, 600)

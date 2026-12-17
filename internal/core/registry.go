@@ -47,6 +47,9 @@ type UserProfile struct {
 	HivePath       string
 	HiveLoaded     bool
 	HiveAccessible bool
+	// PathNotAccessed records why Path and HivePath were not opened, for
+	// example a ProfileImagePath that names a network share.
+	PathNotAccessed string
 }
 
 type ScopeCounts struct {

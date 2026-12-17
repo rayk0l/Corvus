@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/rayk0l/corvus/internal/core"
+	"github.com/rayk0l/corvus/internal/pathguard"
+	"github.com/rayk0l/corvus/internal/wintrust"
 )
 
 const sampleTask = `<?xml version="1.0" encoding="UTF-16"?>
@@ -181,5 +183,76 @@ func TestBinKey(t *testing.T) {
 		if got := binKey(in); got != want {
 			t.Errorf("binKey(%q)=%q want %q", in, got, want)
 		}
+	}
+}
+
+func TestNetworkTaskCommandIsNeverOpened(t *testing.T) {
+	oldStat, oldSig := statTaskBinary, checkTaskSignature
+	t.Cleanup(func() { statTaskBinary, checkTaskSignature = oldStat, oldSig })
+	statTaskBinary = func(p string) (os.FileInfo, error) {
+		t.Fatalf("network task command reached os.Stat: %s", p)
+		return nil, nil
+	}
+	checkTaskSignature = func(p string) wintrust.Result {
+		t.Fatalf("network task command reached signature verification: %s", p)
+		return wintrust.Result{}
+	}
+	for _, command := range []string{
+		`\\corvus-test-host.invalid\share\updater.exe`,
+		`"\\?\UNC\corvus-test-host.invalid\share\updater.exe"`,
+		`\\corvus-test-host.invalid@SSL\DavWWWRoot\updater.exe`,
+	} {
+		if trustedBinary(command) {
+			t.Errorf("network command %s reported trusted", command)
+		}
+		if got := commandPathAccess(command); got != pathguard.ReasonNetworkPath {
+			t.Errorf("commandPathAccess(%s)=%q; want %q", command, got, pathguard.ReasonNetworkPath)
+		}
+	}
+
+	task := &parsedTask{name: "Updater",
+		actions: []execAction{{Command: `\\corvus-test-host.invalid\share\powershell.exe`,
+			Arguments: `-EncodedCommand SGVsbG8=`}}}
+	findings := analyse(task)
+	if len(findings) != 1 {
+		t.Fatalf("encoded network-hosted task findings=%+v; want one", findings)
+	}
+	if got := findings[0].Details["command_path_access"]; got != pathguard.ReasonNetworkPath {
+		t.Fatalf("finding command_path_access=%v; want %q", got, pathguard.ReasonNetworkPath)
+	}
+}
+
+func TestLocalTaskCommandStillVerified(t *testing.T) {
+	oldStat, oldSig := statTaskBinary, checkTaskSignature
+	t.Cleanup(func() { statTaskBinary, checkTaskSignature = oldStat, oldSig })
+	local := filepath.Join(t.TempDir(), "vendor-updater.exe")
+	if err := os.WriteFile(local, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	verified := ""
+	checkTaskSignature = func(p string) wintrust.Result {
+		verified = p
+		return wintrust.Result{Signed: true, Trusted: true}
+	}
+	if !trustedBinary(`"` + local + `"`) {
+		t.Fatal("trusted local task binary was not exempted")
+	}
+	if verified != local {
+		t.Fatalf("signature verified %q; want %q", verified, local)
+	}
+	if got := commandPathAccess(local); got != "" {
+		t.Fatalf("local command annotated as %q", got)
+	}
+	if got := commandPathAccess("powershell.exe"); got != "" {
+		t.Fatalf("bare command name annotated as %q", got)
+	}
+	task := &parsedTask{name: "Updater",
+		actions: []execAction{{Command: `C:\Users\Public\powershell.exe`, Arguments: `-WindowStyle Hidden`}}}
+	findings := analyse(task)
+	if len(findings) != 1 {
+		t.Fatalf("local lookalike findings=%+v; want one", findings)
+	}
+	if _, annotated := findings[0].Details["command_path_access"]; annotated {
+		t.Fatal("local command path must not carry a not-accessed annotation")
 	}
 }

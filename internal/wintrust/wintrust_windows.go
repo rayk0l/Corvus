@@ -16,6 +16,8 @@ import (
 	"sync"
 	"syscall"
 	"unsafe"
+
+	"github.com/rayk0l/corvus/internal/pathguard"
 )
 
 var (
@@ -246,6 +248,9 @@ type Result struct {
 	Signed  bool
 	Trusted bool // verified against a machine-trusted root (embedded or catalog)
 	Revoked bool // signer thumbprint found in the local revoked-cert list
+	// NotAccessed is set when the path guard refused to open the file, for
+	// example a UNC path. Signed and Trusted are then unknown, not false.
+	NotAccessed string
 }
 
 var (
@@ -254,7 +259,9 @@ var (
 )
 
 // CheckFileSignature verifies a file's digital signature (embedded first,
-// catalog fallback) with an in-process cache keyed by absolute path.
+// catalog fallback) with an in-process cache keyed by absolute path. Paths
+// rejected by the path guard are never opened; their result carries
+// NotAccessed instead of a signature verdict.
 func CheckFileSignature(path string) Result {
 	abs, err := filepath.Abs(path)
 	if err != nil {
@@ -267,7 +274,12 @@ func CheckFileSignature(path string) Result {
 	}
 	cacheMu.RUnlock()
 
-	res := checkUncached(abs)
+	var res Result
+	if err := pathguard.Check(abs); err != nil {
+		res = Result{NotAccessed: pathguard.Reason(err)}
+	} else {
+		res = checkUncached(abs)
+	}
 
 	cacheMu.Lock()
 	if len(cache) < 8192 { // simple bound; scans rarely exceed this

@@ -11,6 +11,8 @@ type Result struct {
 	Signed  bool
 	Trusted bool
 	Revoked bool // always false on non-Windows
+	// NotAccessed mirrors the Windows field; it is never set here.
+	NotAccessed string
 }
 
 // CheckFileSignature is a stub on non-Windows platforms.

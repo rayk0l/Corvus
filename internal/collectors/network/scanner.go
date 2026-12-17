@@ -194,6 +194,8 @@ func observeSignature(result wintrust.Result) signatureObservation {
 	status := "unsigned or verification unavailable"
 	if runtime.GOOS != "windows" {
 		status = "unsupported"
+	} else if result.NotAccessed != "" {
+		status = "not verified: " + result.NotAccessed
 	} else if result.Revoked {
 		status = "revoked by local revocation list"
 	} else if result.Trusted {
