@@ -23,6 +23,55 @@ jobs:
       - run: go test ./...
       - run: go vet ./...
 
+  # The Windows pilot is built with -tags yara (scripts/package-windows-pilot.ps1).
+  # This job compiles, vets and tests that exact build path on every push.
+  # Engine tests that need the hash-pinned yara.exe skip when it is not on PATH,
+  # so a green run proves the yara build compiles and its parsing/policy tests
+  # pass, not that a live yara.exe scan ran.
+  yara-tag-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go vet -tags yara ./...
+      - run: go test -tags yara ./... -count=1
+
+  # Linux/macOS have no YARA layer. With -tags yara they must still compile and
+  # report "yara_unsupported_on_platform" instead of silently claiming coverage.
+  yara-tag-unsupported:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go vet -tags yara ./...
+      - run: go vet -tags yara ./...
+        env:
+          GOOS: darwin
+      - run: go test -tags yara ./internal/collectors/filescan/ -count=1
+
+  gofmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: gofmt -l
+        run: |
+          unformatted="$(gofmt -l $(git ls-files '*.go'))"
+          if [ -n "$unformatted" ]; then
+            echo "gofmt needed on:"
+            echo "$unformatted"
+            exit 1
+          fi
+
   race:
     runs-on: windows-latest
     steps:

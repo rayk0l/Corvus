@@ -1,16 +1,19 @@
-//go:build !yara
+//go:build !windows || !yara
 
 package filescan
 
-// No-YARA fallback: identical surface, zero engine. Build with
-// `-tags yara` to enable the real layer.
+// No-YARA fallback: identical surface, zero engine. The real layer exists
+// only for `windows && yara` (hash-pinned yara.exe sidecar). Any other build
+// gets this stub, and yaraStubFailureReason says why, so a `-tags yara` build
+// on Linux/macOS reports an unsupported platform instead of failing to compile
+// or pretending YARA ran.
 
 import "context"
 
 type yaraEngine struct{}
 
 func loadYaraEngine(ctx context.Context, dir string, includeCommunity bool, expectedHash string) (*yaraEngine, yaraLoadStatus) {
-	return nil, yaraLoadStatus{FailureReason: "binary_built_without_yara"}
+	return nil, yaraLoadStatus{FailureReason: yaraStubFailureReason}
 }
 
 type yaraMatch struct {
