@@ -121,7 +121,8 @@ func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, e
 		}
 		title := fmt.Sprintf("Anonymous RWX memory in process: %s", display)
 		risk := core.RiskMedium
-		desc := fmt.Sprintf("%d anonymous RWX region(s); possible injected code.", g.regions)
+		desc := fmt.Sprintf("%d anonymous readable-writable-executable region(s) observed in /proc maps. "+
+			"JIT compilers and language runtimes commonly create these; code injection is one unverified explanation.", g.regions)
 		if g.name == "" {
 			risk = core.RiskInfo
 			desc += " Process name unavailable — likely kernel thread."

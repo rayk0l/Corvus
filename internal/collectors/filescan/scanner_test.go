@@ -544,6 +544,48 @@ func TestExactHashWinsBeforeVerifiedCorvusExemption(t *testing.T) {
 	}
 }
 
+// An exact SHA-256 list match keeps its verdict weight, but the report must
+// say what was observed (a list match) and that the entry's source is not
+// recorded, rather than asserting the file is malware.
+func TestHashIndicatorFindingReportsListMatchNotMalware(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sample.exe")
+	if err := os.WriteFile(path, []byte("hash indicator fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sum, err := hashFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := &scanState{
+		badHashes: map[string]bool{fmt.Sprintf("%x", sum): true}, engine: &signatureEngine{},
+		seenHashes: map[string]bool{}, hashPaths: map[string][]string{},
+		hashFindings: map[string][]int{}, seenTitles: map[string]bool{},
+	}
+	st.scanFile(path, ".exe")
+	if len(st.findings) != 1 {
+		t.Fatalf("findings=%+v", st.findings)
+	}
+	f := st.findings[0]
+	if f.Title != "File SHA-256 matched local hash indicator: sample.exe" {
+		t.Fatalf("title=%q", f.Title)
+	}
+	if !strings.Contains(f.Description, "local hash indicator list") || !strings.Contains(f.Description, "does not record the source") {
+		t.Fatalf("description=%q", f.Description)
+	}
+	for _, text := range []string{f.Title, f.Description, f.Remediation} {
+		lower := strings.ToLower(text)
+		if strings.Contains(lower, "malicious") || strings.Contains(lower, "malware") {
+			t.Fatalf("unsupported claim in report text: %q", text)
+		}
+	}
+	if f.Details["indicator_list"] != "tp/bad_hashes.txt" || f.Details["sha256"] != fmt.Sprintf("%x", sum) {
+		t.Fatalf("details=%v", f.Details)
+	}
+	if v := core.Assess([]core.Result{{Status: core.StatusSuccess, Findings: st.findings}}, true, false).Verdict; v != core.VerdictCompromised {
+		t.Fatalf("exact hash indicator verdict=%s want %s", v, core.VerdictCompromised)
+	}
+}
+
 func TestYARAMatchClassificationUsesProvenanceAndSpecificity(t *testing.T) {
 	tests := []struct {
 		name  string

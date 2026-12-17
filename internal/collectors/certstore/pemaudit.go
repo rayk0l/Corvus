@@ -117,7 +117,8 @@ func auditCerts(certs []*x509.Certificate, now time.Time, trusted map[string]boo
 			fmt.Sprintf("Unknown root certificates in store: %d", len(rogue)),
 			fmt.Sprintf("%d CA certificate(s) in the system trust bundles are not part of the "+
 				"Mozilla root baseline. A corporate TLS-inspection proxy is a common benign cause, "+
-				"but attacker-installed rogue roots enable silent traffic interception (T1553.004).",
+				"but a root added without authorization would allow TLS interception (T1553.004). "+
+				"Membership outside the baseline does not show who added it or why.",
 				len(rogue)))
 		f.Confidence = 60
 		f.MitreID = "T1553.004"

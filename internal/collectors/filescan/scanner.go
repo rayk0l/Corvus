@@ -773,13 +773,15 @@ func (st *scanState) scanFile(path, ext string) {
 		}
 		if st.badHashes[strings.ToLower(sumHex)] {
 			f := core.NewFinding(moduleName, core.RiskCritical,
-				"Malicious file detected: "+filepath.Base(path),
-				"File hash matches known malware signature.")
+				"File SHA-256 matched local hash indicator: "+filepath.Base(path),
+				"The file's SHA-256 exactly matches an entry in the local hash indicator list (tp/bad_hashes.txt). "+
+					"The list does not record the source of each entry; confirm the indicator against its origin before acting on the match.")
 			f.EvidenceClass = core.EvidenceConfirmedIndicator
 			f.Confidence = 98
 			f.Details = map[string]any{
 				"path": path, "sha256": sumHex,
-				"detection": "Hash Match",
+				"detection":      "SHA-256 indicator match",
+				"indicator_list": "tp/bad_hashes.txt",
 			}
 			f.MitreID = "T1204.002"
 			f.Remediation = "Preserve the file and metadata, prevent further execution, and follow validated incident-response procedures."
@@ -954,13 +956,13 @@ func (st *scanState) scanFile(path, ext string) {
 			if st.tryClaimTitle(title + "|" + sumHex) {
 				f := core.NewFinding(moduleName, core.RiskInfo, title,
 					"Binary verified against a machine-trusted root AND built by a "+
-						"known installer framework — compressed payload is expected. "+
+						"known installer framework — compressed, high-entropy sections are expected. "+
 						"Recorded for audit parity; suppressed findings would hide stolen-cert abuse.")
 				f.Confidence = 15
 				f.EvidenceClass = installerEvidenceClass(conf)
 				f.Details = map[string]any{
 					"path": path, "sha256": sumHex,
-					"fp_reason":       "trusted-signed installer payload",
+					"fp_reason":       "trusted-signed installer framework",
 					"packer_sections": pe.packerSections,
 					"high_entropy":    pe.highEntropy,
 					"rwx_sections":    pe.rwxSections,
@@ -989,7 +991,7 @@ func (st *scanState) scanFile(path, ext string) {
 				f.Remediation = "No action needed unless the vendor is unknown to your org."
 				st.addFinding(f)
 			}
-		case 30: // untrusted (or revoked-signed) installer payload
+		case 30: // untrusted (or revoked-signed) installer framework
 			title := fmt.Sprintf("Installer package: %s", base)
 			if st.tryClaimTitle(title + "|" + sumHex) {
 				desc := "Binary built by a known installer framework with compressed/high-entropy " +
@@ -997,7 +999,7 @@ func (st *scanState) scanFile(path, ext string) {
 				details := map[string]any{
 					"path":      path,
 					"sha256":    sumHex,
-					"fp_reason": "Installer framework payload",
+					"fp_reason": "Installer framework sections",
 				}
 				if sig.Revoked {
 					details["revoked_signer"] = true

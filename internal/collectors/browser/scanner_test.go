@@ -9,20 +9,42 @@ import (
 	"github.com/rayk0l/corvus/internal/core"
 )
 
-func TestKnownMaliciousExtensionIsConfirmedIndicator(t *testing.T) {
-	findings := analyseExtension("Chrome", "nkcpopggjcjnbicmceeepmaaofdcfffd", "/tmp/ext", provenanceStore, manifest{Name: "Bad Extension", Version: "1"})
+// The embedded extension ID list has no recorded source, so a match must
+// stay visible for review without driving the verdict or claiming harm.
+func TestEmbeddedIndicatorExtensionIDIsUnverifiedAnomaly(t *testing.T) {
+	findings := analyseExtension("Chrome", "nkcpopggjcjnbicmceeepmaaofdcfffd", "/tmp/ext", provenanceStore, manifest{Name: "Listed Extension", Version: "1"})
 	if len(findings) != 1 {
 		t.Fatalf("got %d findings, want 1", len(findings))
 	}
-	if findings[0].EvidenceClass != core.EvidenceConfirmedIndicator {
-		t.Fatalf("evidence class=%s want %s", findings[0].EvidenceClass, core.EvidenceConfirmedIndicator)
+	f := findings[0]
+	if f.EvidenceClass != core.EvidenceAnomaly || f.EvidenceClass.AffectsThreatAssessment() {
+		t.Fatalf("evidence class=%s want %s", f.EvidenceClass, core.EvidenceAnomaly)
+	}
+	if f.Title != "Extension ID matched embedded indicator list: Listed Extension" {
+		t.Fatalf("title=%q", f.Title)
+	}
+	if !strings.Contains(f.Description, "no recorded source") || !strings.Contains(f.Description, "does not establish") {
+		t.Fatalf("description does not state the list's missing provenance: %q", f.Description)
+	}
+	for _, text := range []string{f.Title, f.Description, f.Remediation} {
+		if strings.Contains(strings.ToLower(text), "malicious") {
+			t.Fatalf("unsupported claim in report text: %q", text)
+		}
+	}
+	if f.Details["indicator_list"] == nil || f.Details["install_provenance"] != string(provenanceStore) {
+		t.Fatalf("details=%v", f.Details)
+	}
+	assessment := core.Assess([]core.Result{{Status: core.StatusSuccess, Findings: findings}}, true, false)
+	if assessment.Verdict != core.VerdictNoIndicators {
+		t.Fatalf("unsourced extension ID changed the verdict to %s", assessment.Verdict)
 	}
 }
 
-func TestKnownMaliciousExtensionWithLocalizedNameIsStillDetected(t *testing.T) {
+func TestEmbeddedIndicatorExtensionWithLocalizedNameIsStillReported(t *testing.T) {
 	for _, name := range []string{"", "__MSG_extensionName__"} {
 		findings := analyseExtension("Chrome", "nkcpopggjcjnbicmceeepmaaofdcfffd", "/tmp/ext", provenanceUnknown, manifest{Name: name})
-		if len(findings) != 1 || findings[0].EvidenceClass != core.EvidenceConfirmedIndicator {
+		if len(findings) != 1 || findings[0].EvidenceClass != core.EvidenceAnomaly ||
+			!strings.HasSuffix(findings[0].Title, "nkcpopggjcjnbicmceeepmaaofdcfffd") {
 			t.Fatalf("name=%q findings=%+v", name, findings)
 		}
 	}

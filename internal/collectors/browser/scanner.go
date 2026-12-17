@@ -1,5 +1,5 @@
 // Package browser analyses installed browser extensions for risky
-// permissions and known-malicious IDs. Supports Chromium-family data
+// permissions and IDs on an embedded indicator list. Supports Chromium-family data
 // dirs (Chrome, Edge, Brave, Opera).
 package browser
 
@@ -46,7 +46,11 @@ func isAllHostsPerm(p string) bool {
 		p == "http://*/*" || p == "https://*/*"
 }
 
-var knownMaliciousIDs = map[string]bool{
+// indicatorExtensionIDs is an embedded list with no recorded source or date.
+// Until its provenance is documented, a match is reported as an ANOMALY that
+// does not affect the verdict, not as a confirmed indicator. Move it to a
+// sigpack list with per-entry provenance before raising the class again.
+var indicatorExtensionIDs = map[string]bool{
 	"nkcpopggjcjnbicmceeepmaaofdcfffd": true,
 	"bhmmoommlopnapaabhjjjbolkpjkdawn": true,
 }
@@ -219,17 +223,19 @@ func extensionProvenanceChecked(profile string) (map[string]extensionProvenance,
 // analyseExtension applies the legacy decision table to one extension.
 func analyseExtension(browserName, extID, extPath string, provenance extensionProvenance, m manifest) []core.Finding {
 	name := m.Name
-	if knownMaliciousIDs[extID] {
+	if indicatorExtensionIDs[extID] {
 		if name == "" || strings.HasPrefix(name, "__MSG_") {
 			name = extID
 		}
-		f := core.NewFinding(moduleName, core.RiskCritical,
-			fmt.Sprintf("Known malicious extension: %s", name),
-			fmt.Sprintf("Extension '%s' (%s) is on the malicious list.", name, extID))
-		f.EvidenceClass = core.EvidenceConfirmedIndicator
-		f.Confidence = 95
+		f := core.NewFinding(moduleName, core.RiskHigh,
+			fmt.Sprintf("Extension ID matched embedded indicator list: %s", name),
+			fmt.Sprintf("Installed extension '%s' has ID %s, which is on Corvus's embedded extension indicator list. "+
+				"The list has no recorded source, so the match identifies the extension for review but does not establish that it is harmful.", name, extID))
+		f.EvidenceClass = core.EvidenceAnomaly
+		f.Confidence = 60
 		f.Details = map[string]any{
-			"extension_id": extID, "browser": browserName, "path": extPath}
+			"extension_id": extID, "browser": browserName, "path": extPath,
+			"install_provenance": string(provenance), "indicator_list": "embedded (source not recorded)"}
 		f.MitreID = "T1176"
 		f.Remediation = "Preserve extension metadata, verify the local indicator source and extension identity, then follow approved response procedures."
 		return []core.Finding{f}
