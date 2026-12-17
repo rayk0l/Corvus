@@ -1,6 +1,6 @@
 ---
 name: detection-change
-description: Use when implementing or reviewing Corvus findings, detectors, correlations, or report wording.
+description: Use when implementing or reviewing Corvus findings, detectors, EvidenceClass/RiskLevel/confidence choices, correlations, remediation text, or report wording. Holds the claim-discipline wording gate, correlation gate, remediation/report gates and validation steps.
 ---
 
 # Detection Change
@@ -43,6 +43,13 @@ correlation narrative, and final report summaries.
    signature, installer, and allowlist suppressions.
 8. Keep evidence fields minimal and privacy-safe.
 
+For each finding also answer: what additional evidence would strengthen or
+weaken the interpretation? `EvidenceClass` values that affect assessment
+(`CONFIRMED_INDICATOR`, `MALICIOUS_BEHAVIOR`, `FORENSIC_TRACE`) require a
+source locator (`core.Finding.HasSourceLocator`); otherwise `Validate()` drops
+the finding and the collector becomes partial. `DefaultEvidenceClass` never
+returns an assessment class: set the class explicitly.
+
 Do not create a detector from intuition alone. Ground it in documented OS
 behavior, deterministic evidence, representative fixtures, controlled
 scenarios, or validated lab/field evidence.
@@ -63,7 +70,8 @@ established TCP peer IP matched local threat-intelligence set versus known C2
 certutil -urlcache + certutil socket, mshta URL + mshta socket, bitsadmin /transfer + bitsadmin socket may be two sensor views of one action
 ```
 
-The first two contrast supportable observations with stronger unsupported
+Use the left-hand observation unless independent evidence supports the
+stronger right-hand interpretation. The first two contrast supportable observations with stronger unsupported
 claims. The third prevents two collectors observing one action from being
 treated as independent confirmation.
 
@@ -88,6 +96,10 @@ independence justify it. Before changing correlation:
 
 Every correlation change must include both a positive regression test and a
 benign/negative regression test.
+
+The rule table in `internal/core/correlator.go` is currently empty on purpose;
+`TestCorrelationRulesMatchProducerSemantics` guards it. A new rule must satisfy
+this gate and update that test.
 
 ## Remediation Gate
 

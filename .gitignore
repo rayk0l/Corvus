@@ -1,6 +1,8 @@
 # Local work and tool state
 /.local/
-/.claude/
+# Claude Code local state stays private; project skills are shared.
+/.claude/*
+!/.claude/skills/
 /.superpowers/
 /.cache/
 /.gocache/
@@ -8,6 +10,7 @@
 /.gotmp/
 /.pytest_cache/
 /SecurityScanReports/
+/.opencode/skills/security-audit-skill-main/
 
 # Build and release output
 /dist/
