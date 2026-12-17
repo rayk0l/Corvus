@@ -256,3 +256,76 @@ func TestLocalTaskCommandStillVerified(t *testing.T) {
 		t.Fatal("local command path must not carry a not-accessed annotation")
 	}
 }
+
+// A task whose action is an untrusted binary in a user-writable location must
+// not stay silent, including under \Microsoft\Windows\.
+func TestUntrustedTaskBinaryInUserWritableLocation(t *testing.T) {
+	oldStat, oldSig := statTaskBinary, checkTaskSignature
+	t.Cleanup(func() { statTaskBinary, checkTaskSignature = oldStat, oldSig })
+	exists := writeTemp(t, "stub.exe", "x")
+	info, err := os.Stat(exists)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statTaskBinary = func(string) (os.FileInfo, error) { return info, nil }
+
+	windowsTask := func(command string) *parsedTask {
+		return &parsedTask{
+			name:    "D8F3A1",
+			path:    `C:\Windows\System32\Tasks\Microsoft\Windows\DeviceHealth\D8F3A1`,
+			author:  "Microsoft Corporation",
+			windows: true,
+			actions: []execAction{{Command: command}},
+		}
+	}
+	systemRoot := defaultSystemRoot()
+	drive := filepath.VolumeName(systemRoot)
+	tests := []struct {
+		name    string
+		command string
+		trusted bool
+		want    int
+	}{
+		{"unsigned ProgramData exe under DeviceHealth", drive + `\ProgramData\windows-check-tools.exe`, false, 1},
+		{"quoted Users Public exe", `"` + drive + `\Users\Public\winsvc.exe"`, false, 1},
+		{"Windows Temp exe", filepath.Join(systemRoot, "Temp", "svchost.exe"), false, 1},
+		{"unexpanded TEMP", `%TEMP%\updater.exe`, false, 1},
+		{"user AppData Local Temp", drive + `\Users\alice\AppData\Local\Temp\x.exe`, false, 1},
+		{"traversal out of ProgramData", drive + `\ProgramData\..\Windows\System32\svc.exe`, false, 0},
+		{"signed vendor exe in ProgramData", drive + `\ProgramData\Vendor\updater.exe`, true, 0},
+		{"System32 binary", filepath.Join(systemRoot, "System32", "svchost.exe"), false, 0},
+		{"network path is not classified", `\\corvus-test-host.invalid\share\x.exe`, false, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			checkTaskSignature = func(string) wintrust.Result {
+				return wintrust.Result{Signed: tt.trusted, Trusted: tt.trusted}
+			}
+			findings := analyse(windowsTask(tt.command))
+			if len(findings) != tt.want {
+				t.Fatalf("findings=%+v; want %d", findings, tt.want)
+			}
+			if tt.want == 0 {
+				return
+			}
+			f := findings[0]
+			if f.EvidenceClass != core.EvidenceAnomaly || f.Risk != core.RiskHigh || f.Confidence != 75 {
+				t.Fatalf("class/risk/conf = %s/%s/%d", f.EvidenceClass, f.Risk, f.Confidence)
+			}
+			if !strings.Contains(f.Title, "user-writable location") {
+				t.Fatalf("title = %q", f.Title)
+			}
+		})
+	}
+}
+
+// The new case comes after the existing ones: a LOLBin with suspicious
+// arguments keeps its original classification even from a writable path.
+func TestUserWritableCaseDoesNotReorderExistingCases(t *testing.T) {
+	task := &parsedTask{name: "Updater", author: "EVILCORP\\bob",
+		actions: []execAction{{Command: `C:\ProgramData\powershell.exe`, Arguments: `-EncodedCommand SGVsbG8=`}}}
+	findings := analyse(task)
+	if len(findings) != 1 || findings[0].Confidence != 70 || !strings.HasPrefix(findings[0].Title, "Suspicious scheduled task:") {
+		t.Fatalf("findings=%+v", findings)
+	}
+}

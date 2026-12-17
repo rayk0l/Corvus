@@ -324,6 +324,42 @@ func trustedBinary(command string) bool {
 	return checkTaskSignature(clean).Trusted
 }
 
+// userWritableTaskPath reports whether a task command names a binary under a
+// location ordinary users can write to: ProgramData, Users\Public, a user
+// temp directory or the Windows temp directory, either as an absolute path
+// or as the unexpanded environment form used in task XML. The path guard
+// runs first: a path it reports as remote or unverifiable is never
+// classified (it is annotated with command_path_access instead). As in
+// commandPathAccess, the guard's relative-path reason does not block,
+// because unexpanded %VAR% forms are relative to it. The decision is
+// lexical: nothing is opened.
+func userWritableTaskPath(command string) bool {
+	clean := taskCommandPath(command)
+	if clean == "" || pathguard.Remote(pathguard.Reason(pathguard.Check(clean))) {
+		return false
+	}
+	p := strings.ToLower(filepath.Clean(strings.ReplaceAll(clean, "/", `\`)))
+	root := strings.ToLower(filepath.Clean(defaultSystemRoot()))
+	drive := strings.ToLower(filepath.VolumeName(root))
+	prefixes := []string{
+		`%programdata%\`, `%public%\`, `%temp%\`, `%tmp%\`,
+		`%systemroot%\temp\`, `%windir%\temp\`,
+		root + `\temp\`,
+	}
+	if drive != "" {
+		prefixes = append(prefixes, drive+`\programdata\`, drive+`\users\public\`)
+		if strings.HasPrefix(p, drive+`\users\`) && strings.Contains(p, `\appdata\local\temp\`) {
+			return true
+		}
+	}
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(p, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func systemPowerShellCommand(command string) bool {
 	command = strings.ToLower(strings.TrimSpace(strings.Trim(strings.TrimSpace(command), `"'`)))
 	suffix := `\system32\windowspowershell\v1.0\powershell.exe`
@@ -383,6 +419,13 @@ func analyse(t *parsedTask, sensitive ...bool) []core.Finding {
 		case isLolbin && t.elevated && !t.windows && !t.authorSafe():
 			risk = core.RiskMedium
 			title = fmt.Sprintf("Elevated LOLBin task: %s", t.name)
+		case userWritableTaskPath(act.Command):
+			// Reaching here means trustedBinary()==false: trusted non-LOLBins
+			// were skipped above and LOLBins are never trusted. Applies under
+			// \Microsoft\Windows\ too, where tasks can be hidden by name.
+			risk = core.RiskHigh
+			confidence = 75
+			title = fmt.Sprintf("Scheduled task action in user-writable location: %s", t.name)
 		default:
 			continue
 		}
