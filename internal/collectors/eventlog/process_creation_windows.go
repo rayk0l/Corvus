@@ -91,6 +91,10 @@ func processCreationFindings(ctx context.Context, events []evt, limit int) ([]co
 		failures = append(failures, core.NewPartialCoverageError(false,
 			"Security 4688 records without NewProcessName: %d", malformed))
 	}
+	w3wpFindings, w3wpErr := w3wpChildFindings(events)
+	if w3wpErr != nil {
+		failures = append(failures, w3wpErr)
+	}
 	if withoutCommand > 0 {
 		failures = append(failures, core.NewPartialCoverageError(false,
 			"Security 4688 PowerShell command lines unavailable: %d of %d process creations", withoutCommand, total))
@@ -143,5 +147,147 @@ func processCreationFindings(ctx context.Context, events []evt, limit int) ([]co
 		f.Remediation = "Verify the command source and related 4104 or file evidence. Preserve the event before taking response action."
 		findings = append(findings, f)
 	}
+	findings = append(findings, w3wpFindings...)
 	return findings, errors.Join(failures...)
+}
+
+// w3wpChildRule classifies a child process created by the IIS worker.
+type w3wpChildRule struct {
+	class      core.EvidenceClass
+	risk       core.RiskLevel
+	confidence int
+	rationale  string
+}
+
+// w3wpChildRules maps child basenames (parent w3wp.exe) to a class. csc, vbc
+// and cvtres are created by ASP.NET dynamic compilation during normal
+// operation, so they stay CONTEXT.
+var w3wpChildRules = func() map[string]w3wpChildRule {
+	recon := w3wpChildRule{core.EvidenceForensicTrace, core.RiskCritical, 85,
+		"Web worker processes rarely create reconnaissance or transfer utilities in legitimate applications."}
+	shell := w3wpChildRule{core.EvidenceForensicTrace, core.RiskHigh, 75,
+		"Some legitimate applications start a shell from the web worker (report engines, legacy integrations); verify against the application's expected behavior."}
+	build := w3wpChildRule{core.EvidenceAnomaly, core.RiskHigh, 70,
+		"MSBuild under the web worker is unusual; benign frequency is not yet measured."}
+	compile := w3wpChildRule{core.EvidenceContext, core.RiskInfo, 40,
+		"ASP.NET dynamic compilation creates compiler processes from the web worker during normal operation."}
+	rules := map[string]w3wpChildRule{}
+	for _, n := range []string{"whoami", "certutil", "mshta", "curl", "bitsadmin", "net", "nltest"} {
+		rules[n+".exe"] = recon
+	}
+	for _, n := range []string{"cmd", "powershell", "pwsh"} {
+		rules[n+".exe"] = shell
+	}
+	rules["msbuild.exe"] = build
+	for _, n := range []string{"csc", "vbc", "cvtres"} {
+		rules[n+".exe"] = compile
+	}
+	return rules
+}()
+
+// w3wpChildSourceLog names the query that holds the records, so findings
+// that aggregate several events still carry a source locator.
+const w3wpChildSourceLog = "Security log, EventID 4688, trailing 7 days (wevtutil qe Security)"
+
+type w3wpChildAgg struct {
+	count         int
+	first, last   time.Time
+	lastRecord    uint64
+	sampleRecords []uint64
+	identities    map[string]bool
+}
+
+// w3wpChildFindings reports child processes whose 4688 ParentProcessName is
+// w3wp.exe, one finding per child basename. It reads the same events as the
+// PowerShell summary; it never issues another query. A 4688 record shows that
+// a process was created, not that its command succeeded.
+func w3wpChildFindings(events []evt) ([]core.Finding, error) {
+	withParent := 0
+	aggs := map[string]*w3wpChildAgg{}
+	for _, event := range events {
+		image := strings.TrimSpace(dataOr(event, "NewProcessName"))
+		if image == "" {
+			continue
+		}
+		parent := strings.TrimSpace(dataOr(event, "ParentProcessName"))
+		if parent == "" {
+			continue
+		}
+		withParent++
+		if !strings.EqualFold(filepath.Base(parent), "w3wp.exe") {
+			continue
+		}
+		child := strings.ToLower(filepath.Base(image))
+		if _, ok := w3wpChildRules[child]; !ok {
+			continue
+		}
+		a := aggs[child]
+		if a == nil {
+			a = &w3wpChildAgg{identities: map[string]bool{}}
+			aggs[child] = a
+		}
+		a.count++
+		if event.RecordID != 0 && len(a.sampleRecords) < 3 {
+			a.sampleRecords = append(a.sampleRecords, event.RecordID)
+		}
+		if when, err := time.Parse(time.RFC3339Nano, event.Time); err == nil {
+			if a.first.IsZero() || when.Before(a.first) {
+				a.first = when
+			}
+			if when.After(a.last) {
+				a.last, a.lastRecord = when, event.RecordID
+			}
+		}
+		if user := strings.TrimSpace(dataOr(event, "SubjectUserName")); user != "" {
+			a.identities[user] = true
+		}
+	}
+	var coverageErr error
+	if len(events) > 0 && withParent == 0 {
+		coverageErr = core.NewPartialCoverageError(false,
+			"Security 4688 records carry no ParentProcessName; web worker child processes could not be observed")
+	}
+	children := make([]string, 0, len(aggs))
+	for child := range aggs {
+		children = append(children, child)
+	}
+	sort.Strings(children)
+	findings := make([]core.Finding, 0, len(children))
+	for _, child := range children {
+		a, rule := aggs[child], w3wpChildRules[child]
+		identities := make([]string, 0, len(a.identities))
+		for id := range a.identities {
+			identities = append(identities, id)
+		}
+		sort.Strings(identities)
+		f := core.NewFinding(moduleName, rule.risk,
+			fmt.Sprintf("IIS worker w3wp.exe process created %s (%d event(s))", child, a.count),
+			fmt.Sprintf("Security 4688 records show w3wp.exe as the parent of %s. The record shows the process was created; it does not show what the process did or whether its command succeeded. %s", child, rule.rationale))
+		f.Kind = "eventlog.w3wp_child_process_created"
+		f.EvidenceClass = rule.class
+		f.Confidence = rule.confidence
+		f.Details = map[string]any{
+			"event_id": 4688, "source_channel": "Security", "parent_image": "w3wp.exe",
+			"child_image": child, "event_count": a.count, "sample_record_ids": a.sampleRecords,
+			"app_pool_identities": identities, "queried_events": len(events),
+			core.LocatorSourceLog: w3wpChildSourceLog,
+			"time_semantics":      "first and last matched process creation in queried records",
+		}
+		if !a.first.IsZero() {
+			f.Details["first_seen"] = a.first.UTC().Format(time.RFC3339)
+			f.Details["last_seen"] = a.last.UTC().Format(time.RFC3339)
+			last := a.last
+			f.ObservedAt = &last
+		}
+		if a.count == 1 && a.lastRecord != 0 {
+			f.RawObservationID = fmt.Sprintf("Security:4688:%d", a.lastRecord)
+		}
+		if rule.class == core.EvidenceContext {
+			f.Remediation = "No action on its own; relevant only alongside other web worker evidence in the same time window."
+		} else {
+			f.Remediation = "Preserve the 4688 records; identify the site from the app pool identity, then review its IIS logs, Temporary ASP.NET Files and webroot changes around the event time before response action."
+		}
+		findings = append(findings, f)
+	}
+	return findings, coverageErr
 }
