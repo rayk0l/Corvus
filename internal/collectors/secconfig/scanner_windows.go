@@ -3,12 +3,23 @@
 // Package secconfig implements Windows hardening checks via PowerShell
 // (list-args, shell=False) and registry reads. Port of legacy
 // security_config_scanner.py with the same risk levels.
+//
+// Coverage honesty: a check whose command or registry read fails produces no
+// finding. It is reported as an unavailable check, and the collector result
+// becomes partial (or failed when no check could be evaluated). An absent
+// observation is never turned into a posture claim.
+//
+// Locale independence: checks compare PowerShell object properties, enum
+// names and integers, which are not localized, rather than console text of
+// native tools, which is.
 package secconfig
 
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/windows/registry"
@@ -31,29 +42,76 @@ func New() *Scanner { return &Scanner{} }
 func (s *Scanner) Name() string { return moduleName }
 func (s *Scanner) Heavy() bool  { return false }
 
-// ps runs a read-only PowerShell snippet, returning stdout lossily decoded.
-func ps(ctx context.Context, script string) string {
-	cmd := collectorutil.SystemCommand(ctx, `WindowsPowerShell\v1.0\powershell.exe`, "-NoProfile", "-Command", script)
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	_ = cmd.Run()
-	return strings.TrimSpace(buf.String())
+// maxReasonLen bounds the command error text kept for an unavailable check.
+const maxReasonLen = 200
+
+// runPS runs a read-only PowerShell snippet. Errors are made terminating so
+// that a failed cmdlet yields a non-zero exit instead of empty output. It is
+// a variable so tests can substitute command results.
+var runPS = func(ctx context.Context, script string) (string, error) {
+	cmd := collectorutil.SystemCommand(ctx, `WindowsPowerShell\v1.0\powershell.exe`,
+		"-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; "+script)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if reason := firstLine(stderr.String()); reason != "" {
+			return "", fmt.Errorf("%w: %s", err, reason)
+		}
+		return "", err
+	}
+	return strings.TrimSpace(stdout.String()), nil
 }
 
-// regInt reads a DWORD from HKLM (0 + ok=false when missing).
-func regInt(path, name string) (uint32, bool) {
+func ps(ctx context.Context, script string) (string, error) { return runPS(ctx, script) }
+
+func firstLine(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
+		s = s[:i]
+	}
+	if len(s) > maxReasonLen {
+		s = s[:maxReasonLen]
+	}
+	return strings.TrimSpace(s)
+}
+
+// regInt reads a DWORD from HKLM. A missing key or value is not an error
+// (ok=false: the setting is not configured); any other failure is.
+func regInt(path, name string) (uint32, bool, error) {
 	k, err := registry.OpenKey(registry.LOCAL_MACHINE, path, registry.QUERY_VALUE)
+	if errors.Is(err, registry.ErrNotExist) {
+		return 0, false, nil
+	}
 	if err != nil {
-		return 0, false
+		return 0, false, fmt.Errorf(`read HKLM\%s: %w`, path, err)
 	}
 	defer k.Close()
 	v, _, err := k.GetIntegerValue(name)
-	return uint32(v), err == nil
+	if errors.Is(err, registry.ErrNotExist) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf(`read HKLM\%s\%s: %w`, path, name, err)
+	}
+	return uint32(v), true, nil
+}
+
+// withRegistryValue records the registry value a posture finding was read
+// from: key, value name and the observed DWORD.
+func withRegistryValue(f core.Finding, path, name string, value uint32) core.Finding {
+	if f.Details == nil {
+		f.Details = map[string]any{}
+	}
+	f.Details[core.LocatorRegistryKey] = `HKLM\` + path
+	f.Details["value_name"] = name
+	f.Details["value_data"] = value
+	return f
 }
 
 type check struct {
 	name string
-	run  func(ctx context.Context, out *[]core.Finding)
+	run  func(ctx context.Context, out *[]core.Finding) error
 }
 
 func mk(risk core.RiskLevel, title, desc, mitre string, conf int) core.Finding {
@@ -84,10 +142,15 @@ var checks = []check{
 	{"Credential Guard / VBS", vbsCheck},
 }
 
-func firewallCheck(ctx context.Context, out *[]core.Finding) {
-	outStr := ps(ctx, `Get-NetFirewallProfile | Select-Object Name,Enabled | ConvertTo-Csv -NoTypeInformation`)
+var errNoOutput = errors.New("command produced no output")
+
+func firewallCheck(ctx context.Context, out *[]core.Finding) error {
+	outStr, err := ps(ctx, `Get-NetFirewallProfile | Select-Object Name,Enabled | ConvertTo-Csv -NoTypeInformation`)
+	if err != nil {
+		return err
+	}
 	if outStr == "" {
-		return
+		return errNoOutput
 	}
 	var disabled []string
 	for _, line := range strings.Split(outStr, "\n") {
@@ -99,7 +162,7 @@ func firewallCheck(ctx context.Context, out *[]core.Finding) {
 		}
 	}
 	if len(disabled) == 0 {
-		return
+		return nil
 	}
 	risk := core.RiskHigh
 	if len(disabled) >= 2 || contains(disabled, "Public") {
@@ -111,12 +174,16 @@ func firewallCheck(ctx context.Context, out *[]core.Finding) {
 		"T1562.001", 85)
 	f.Details = map[string]any{"disabled_profiles": disabled}
 	*out = append(*out, f)
+	return nil
 }
 
-func defenderCheck(ctx context.Context, out *[]core.Finding) {
-	outStr := ps(ctx, `Get-MpPreference | Select-Object DisableIOAVProtection,DisableBehaviorMonitoring,DisableScriptScanning | Format-List`)
+func defenderCheck(ctx context.Context, out *[]core.Finding) error {
+	outStr, err := ps(ctx, `Get-MpPreference | Select-Object DisableIOAVProtection,DisableBehaviorMonitoring,DisableScriptScanning | Format-List`)
+	if err != nil {
+		return err
+	}
 	if outStr == "" {
-		return
+		return errNoOutput
 	}
 	meaning := [][2]string{
 		{"disableioavprotection", "IOAV Protection disabled"},
@@ -133,9 +200,10 @@ func defenderCheck(ctx context.Context, out *[]core.Finding) {
 			risk = core.RiskMedium
 		}
 		*out = append(*out, mk(risk, m[1],
-			fmt.Sprintf("Microsoft Defender: %s — malware has freer reign.", m[1]),
+			fmt.Sprintf("Microsoft Defender: %s. This reduces endpoint protection coverage.", m[1]),
 			"T1562.001", 80))
 	}
+	return nil
 }
 
 func settingTrue(blob, key string) bool {
@@ -151,110 +219,192 @@ func settingTrue(blob, key string) bool {
 	return strings.Contains(strings.ToLower(line), "true")
 }
 
-func uacCheck(ctx context.Context, out *[]core.Finding) {
-	v, ok := regInt(`SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`, "EnableLUA")
-	if ok && v == 0 {
-		*out = append(*out, mk(core.RiskHigh, "UAC is disabled",
-			"User Account Control prompts are disabled; malware elevates silently.",
-			"T1548.002", 80))
+const (
+	uacKey     = `SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`
+	rdpKey     = `SYSTEM\CurrentControlSet\Control\Terminal Server`
+	rdpNLAKey  = `SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp`
+	smbKey     = `SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters`
+	autorunKey = `SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer`
+	lsaKey     = `SYSTEM\CurrentControlSet\Control\Lsa`
+	vbsKey     = `SYSTEM\CurrentControlSet\Control\DeviceGuard`
+)
+
+func uacCheck(ctx context.Context, out *[]core.Finding) error {
+	v, ok, err := regInt(uacKey, "EnableLUA")
+	if err != nil {
+		return err
 	}
+	if ok && v == 0 {
+		*out = append(*out, withRegistryValue(mk(core.RiskHigh, "UAC is disabled",
+			"User Account Control is disabled (EnableLUA=0); processes can gain administrative rights without a consent prompt.",
+			"T1548.002", 80), uacKey, "EnableLUA", v))
+	}
+	return nil
 }
 
-func rdpCheck(ctx context.Context, out *[]core.Finding) {
-	v, ok := regInt(`SYSTEM\CurrentControlSet\Control\Terminal Server`, "fDenyTSConnections")
-	if ok && v == 0 {
-		nla, _ := regInt(`SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp`, "UserAuthentication")
-		desc := "RDP is enabled."
-		risk := core.RiskMedium
-		if nla == 0 {
-			risk = core.RiskHigh
-			desc += " NLA (Network Level Authentication) is OFF — brute-force friendly."
-		}
-		*out = append(*out, mk(risk, "RDP enabled", desc, "T1021.001", 70))
+func rdpCheck(ctx context.Context, out *[]core.Finding) error {
+	v, ok, err := regInt(rdpKey, "fDenyTSConnections")
+	if err != nil {
+		return err
 	}
+	if !ok || v != 0 {
+		return nil
+	}
+	nla, nlaOK, err := regInt(rdpNLAKey, "UserAuthentication")
+	if err != nil {
+		return err
+	}
+	desc := "RDP is enabled."
+	risk := core.RiskMedium
+	switch {
+	case nlaOK && nla == 0:
+		risk = core.RiskHigh
+		desc += " NLA (Network Level Authentication) is OFF — brute-force friendly."
+	case !nlaOK:
+		desc += " The NLA setting was not present in the registry, so NLA state was not observed."
+	}
+	f := withRegistryValue(mk(risk, "RDP enabled", desc, "T1021.001", 70), rdpKey, "fDenyTSConnections", v)
+	if nlaOK {
+		f.Details["nla_registry_key"] = `HKLM\` + rdpNLAKey
+		f.Details["nla_value_name"] = "UserAuthentication"
+		f.Details["nla_value_data"] = nla
+	}
+	*out = append(*out, f)
+	return nil
 }
 
-func smbv1Check(ctx context.Context, out *[]core.Finding) {
-	v, ok := regInt(`SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters`, "SMB1")
+func smbv1Check(ctx context.Context, out *[]core.Finding) error {
+	v, ok, err := regInt(smbKey, "SMB1")
+	if err != nil {
+		return err
+	}
 	if ok && v != 0 {
-		*out = append(*out, mk(core.RiskHigh, "SMBv1 enabled",
+		*out = append(*out, withRegistryValue(mk(core.RiskHigh, "SMBv1 enabled",
 			"SMBv1 is legacy and vulnerable (EternalBlue family). Disable it.",
-			"T1210", 85))
+			"T1210", 85), smbKey, "SMB1", v))
 	}
+	return nil
 }
 
-func guestCheck(ctx context.Context, out *[]core.Finding) {
-	outStr := ps(ctx, `Get-LocalUser -Name Guest | Select-Object Enabled | Format-List`)
-	if strings.Contains(strings.ToLower(outStr), "true") {
+// guestCheck finds the built-in Guest account by its well-known RID 501:
+// the account name is localized ("Konuk" on Turkish Windows) and may be
+// renamed by policy.
+func guestCheck(ctx context.Context, out *[]core.Finding) error {
+	outStr, err := ps(ctx, `$g = Get-LocalUser | Where-Object { $_.SID.Value -match '-501$' } | Select-Object -First 1; if ($null -eq $g) { 'absent' } else { [string]$g.Enabled }`)
+	if err != nil {
+		return err
+	}
+	switch strings.ToLower(outStr) {
+	case "true":
 		*out = append(*out, mk(core.RiskMedium, "Guest account enabled",
 			"The built-in Guest account is active.", "T1078", 70))
+		return nil
+	case "false", "absent":
+		return nil
+	default:
+		return fmt.Errorf("unexpected Guest account state %q", firstLine(outStr))
 	}
 }
 
-func autorunCheck(ctx context.Context, out *[]core.Finding) {
-	v, ok := regInt(`SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer`, "NoDriveTypeAutoRun")
+func autorunCheck(ctx context.Context, out *[]core.Finding) error {
+	v, ok, err := regInt(autorunKey, "NoDriveTypeAutoRun")
+	if err != nil {
+		return err
+	}
 	if !ok || v == 0 || v == 255 {
-		return // 255 = fully disabled autorun (good); 0 = no policy
+		return nil // 255 = fully disabled autorun (good); 0 = no policy
 	}
-	*out = append(*out, mk(core.RiskMedium, "AutoRun/AutoPlay may be enabled",
+	*out = append(*out, withRegistryValue(mk(core.RiskMedium, "AutoRun/AutoPlay may be enabled",
 		"Removable-media AutoRun is not fully restricted.",
-		"T1091", 50))
+		"T1091", 50), autorunKey, "NoDriveTypeAutoRun", v))
+	return nil
 }
 
-func bitlockerCheck(ctx context.Context, out *[]core.Finding) {
-	outStr := ps(ctx, `Get-BitLockerVolume -MountPoint $env:SystemDrive | Select-Object VolumeStatus,ProtectionStatus | Format-List`)
-	l := strings.ToLower(outStr)
-	if l == "" {
-		return
+func bitlockerCheck(ctx context.Context, out *[]core.Finding) error {
+	outStr, err := ps(ctx, `$v = Get-BitLockerVolume -MountPoint $env:SystemDrive; [string]$v.VolumeStatus + '|' + [string]$v.ProtectionStatus`)
+	if err != nil {
+		return err
 	}
-	if strings.Contains(l, "fullydecrypted") || strings.Contains(l, "protectionstatus : off") {
+	status, protection, found := strings.Cut(strings.ToLower(outStr), "|")
+	if !found || status == "" || protection == "" {
+		return fmt.Errorf("unexpected BitLocker state %q", firstLine(outStr))
+	}
+	if status == "fullydecrypted" || protection == "off" {
 		*out = append(*out, mk(core.RiskMedium, "System drive NOT encrypted",
 			bitLockerDisabledDescription,
 			"T1486", 65))
 	}
+	return nil
 }
 
-func secureBootCheck(ctx context.Context, out *[]core.Finding) {
-	outStr := ps(ctx, `Confirm-SecureBootUEFI`)
-	l := strings.ToLower(outStr)
-	switch {
-	case strings.Contains(l, "false"):
+// secureBootCheck separates "this platform has no UEFI Secure Boot"
+// (Confirm-SecureBootUEFI throws PlatformNotSupportedException), which is
+// an observed posture fact, from any other failure such as missing
+// privilege, which is an unavailable check.
+func secureBootCheck(ctx context.Context, out *[]core.Finding) error {
+	outStr, err := ps(ctx, `try { [string](Confirm-SecureBootUEFI) } catch [System.PlatformNotSupportedException] { 'unsupported' }`)
+	if err != nil {
+		return err
+	}
+	switch strings.ToLower(outStr) {
+	case "false":
 		*out = append(*out, mk(core.RiskMedium, "Secure Boot disabled",
 			"Boot-time rootkits and unsigned drivers load freely.", "T1542", 60))
-	case strings.Contains(l, "true"):
+	case "true":
 		// good
+	case "unsupported":
+		*out = append(*out, mk(core.RiskInfo, "Secure Boot not supported on this platform",
+			"The platform reported that UEFI Secure Boot is not supported (for example legacy BIOS boot).", "", 60))
 	default:
-		*out = append(*out, mk(core.RiskInfo, "Secure Boot status unknown",
-			"Could not query Secure Boot (legacy BIOS or permissions).", "", 20))
+		return fmt.Errorf("unexpected Secure Boot state %q", firstLine(outStr))
 	}
+	return nil
 }
 
-func lsassCheck(ctx context.Context, out *[]core.Finding) {
-	v, ok := regInt(`SYSTEM\CurrentControlSet\Control\Lsa`, "RunAsPPL")
+func lsassCheck(ctx context.Context, out *[]core.Finding) error {
+	v, ok, err := regInt(lsaKey, "RunAsPPL")
+	if err != nil {
+		return err
+	}
 	if ok && v == 0 {
-		*out = append(*out, mk(core.RiskHigh, "LSASS not protected (PPL off)",
+		*out = append(*out, withRegistryValue(mk(core.RiskHigh, "LSASS not protected (PPL off)",
 			"Credential dumping tools can read LSASS memory freely.",
-			"T1003.001", 75))
+			"T1003.001", 75), lsaKey, "RunAsPPL", v))
 	}
+	return nil
 }
 
-func vssCheck(ctx context.Context, out *[]core.Finding) {
-	outStr := ps(ctx, `vssadmin list shadows`)
-	if strings.Contains(strings.ToLower(outStr), "no items found") ||
-		outStr == "" {
+// vssCheck counts Win32_ShadowCopy instances, which covers the same set as
+// `vssadmin list shadows` without parsing its localized console text. Only a
+// successful query returning zero produces the finding.
+func vssCheck(ctx context.Context, out *[]core.Finding) error {
+	outStr, err := ps(ctx, `@(Get-CimInstance -ClassName Win32_ShadowCopy).Count`)
+	if err != nil {
+		return err
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(outStr))
+	if err != nil || n < 0 {
+		return fmt.Errorf("unexpected shadow copy count %q", firstLine(outStr))
+	}
+	if n == 0 {
 		*out = append(*out, mk(core.RiskMedium, "No Volume Shadow Copies found",
 			noShadowCopiesDescription,
 			"T1490", 55))
 	}
+	return nil
 }
 
-func vbsCheck(ctx context.Context, out *[]core.Finding) {
-	guard, gOk := regInt(`SYSTEM\CurrentControlSet\Control\DeviceGuard`, "EnableVirtualizationBasedSecurity")
-	if gOk && guard == 0 {
-		*out = append(*out, mk(core.RiskInfo, "Credential Guard / VBS not enabled",
-			"Virtualization-based security is off; LSASS secrets are softer targets.",
-			"T1555", 30))
+func vbsCheck(ctx context.Context, out *[]core.Finding) error {
+	guard, gOk, err := regInt(vbsKey, "EnableVirtualizationBasedSecurity")
+	if err != nil {
+		return err
 	}
+	if gOk && guard == 0 {
+		*out = append(*out, withRegistryValue(mk(core.RiskInfo, "Credential Guard / VBS not enabled",
+			"Virtualization-based security is off; LSASS secrets are softer targets.",
+			"T1555", 30), vbsKey, "EnableVirtualizationBasedSecurity", guard))
+	}
+	return nil
 }
 
 func contains(list []string, s string) bool {
@@ -267,14 +417,41 @@ func contains(list []string, s string) bool {
 }
 
 func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, error) {
+	return runChecks(ctx, checks)
+}
+
+// runChecks evaluates every check. Unavailable checks are named in the
+// returned error: some unavailable -> partial coverage, all unavailable ->
+// failure. The partial result is marked assessment-sufficient because these
+// are POSTURE checks, which cannot influence the threat assessment; the gap
+// is still visible as partial status and reduced collector coverage.
+func runChecks(ctx context.Context, list []check) ([]core.Finding, error) {
 	findings := make([]core.Finding, 0)
-	for _, c := range checks {
+	var unavailable []string
+	for _, c := range list {
 		select {
 		case <-ctx.Done():
 			return findings, ctx.Err()
 		default:
 		}
-		c.run(ctx, &findings)
+		var got []core.Finding
+		if err := c.run(ctx, &got); err != nil {
+			if ctx.Err() != nil {
+				return findings, ctx.Err()
+			}
+			unavailable = append(unavailable, fmt.Sprintf("%s (%s)", c.name, firstLine(err.Error())))
+			continue
+		}
+		findings = append(findings, got...)
 	}
-	return findings, nil
+	switch {
+	case len(unavailable) == 0:
+		return findings, nil
+	case len(unavailable) == len(list):
+		return findings, fmt.Errorf("no security configuration check could be evaluated: %s",
+			strings.Join(unavailable, "; "))
+	default:
+		return findings, core.NewPartialCoverageError(true, "%d of %d security configuration checks unavailable: %s",
+			len(unavailable), len(list), strings.Join(unavailable, "; "))
+	}
 }
