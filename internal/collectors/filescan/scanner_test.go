@@ -892,3 +892,63 @@ func TestDuplicateHashAggregatesPaths(t *testing.T) {
 		t.Fatalf("aggregated paths = %#v", st.findings[0].Details["paths"])
 	}
 }
+
+// Web script extensions must be scan candidates so the webshell string
+// signatures can run; unrelated text files stay out of scope.
+func TestWebScriptFilesReachSignatureEngine(t *testing.T) {
+	const content = "<%@ Page %> var p = new ProcessStartInfo(); p.Arguments = \"cmd.exe /c whoami\";"
+	webshell := signatureDef{
+		ID: "WEBSHELL_ASPX", Name: "ASPX Web Shell", Severity: "CRITICAL",
+		Strings: []string{"ProcessStartInfo", "cmd.exe /c"}, FileTypes: []string{".aspx", ".ashx"},
+	}
+	tests := []struct {
+		name          string
+		filename      string
+		wantCandidate bool
+		wantFindings  int
+	}{
+		{name: "aspx reaches signature engine", filename: "shell.aspx", wantCandidate: true, wantFindings: 1},
+		{name: "ashx reaches signature engine", filename: "handler.ashx", wantCandidate: true, wantFindings: 1},
+		{name: "upper-case extension", filename: "SHELL.ASPX", wantCandidate: true, wantFindings: 1},
+		{name: "asp is a candidate", filename: "legacy.asp", wantCandidate: true},
+		{name: "php is a candidate", filename: "index.php", wantCandidate: true},
+		{name: "txt is not a candidate", filename: "notes.txt", wantCandidate: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, tt.filename), []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			metrics := &core.FileScanMetrics{FileSkipReasons: map[string]int{}, DirectorySkipReasons: map[string]int{}}
+			st := &scanState{
+				badHashes: map[string]bool{}, engine: &signatureEngine{sigs: []signatureDef{webshell}}, metrics: metrics,
+				seenHashes: map[string]bool{}, hashPaths: map[string][]string{},
+				hashFindings: map[string][]int{}, seenTitles: map[string]bool{},
+			}
+			var paths []string
+			st.collect(context.Background(), dir, 0, maxDepth, &paths)
+			if got := len(paths) == 1; got != tt.wantCandidate {
+				t.Fatalf("candidate=%t (paths %v), want %t", got, paths, tt.wantCandidate)
+			}
+			if !tt.wantCandidate {
+				if metrics.FileSkipReasons["unsupported_type"] != 1 {
+					t.Fatalf("skip reasons = %v", metrics.FileSkipReasons)
+				}
+				return
+			}
+			st.scanFile(paths[0], strings.ToLower(filepath.Ext(paths[0])))
+			if metrics.FilesStringScanned != 1 {
+				t.Fatalf("file was not string-scanned: %+v", metrics)
+			}
+			if len(st.findings) != tt.wantFindings {
+				t.Fatalf("findings = %d, want %d: %+v", len(st.findings), tt.wantFindings, st.findings)
+			}
+			for _, f := range st.findings {
+				if f.EvidenceClass != core.EvidenceAnomaly || f.Confidence != 55 {
+					t.Fatalf("class/conf = %s/%d, want ANOMALY/55", f.EvidenceClass, f.Confidence)
+				}
+			}
+		})
+	}
+}

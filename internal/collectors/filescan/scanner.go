@@ -46,6 +46,9 @@ var targetExtensions = map[string]bool{
 	".ps1": true, ".bat": true, ".cmd": true, ".vbs": true, ".js": true,
 	".hta": true, ".wsf": true, ".com": true, ".sys": true, ".ocx": true,
 	".so": true, ".dylib": true, ".sh": true, ".py": true, ".jar": true,
+	// Server-side web scripts: without these the WEBSHELL_ASPX and
+	// WEBSHELL_PHP string signatures could never be evaluated.
+	".aspx": true, ".ashx": true, ".asp": true, ".php": true,
 }
 
 // skipDirNames are never descended into (huge, irrelevant, or noisy).
