@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/rayk0l/corvus/internal/core"
 )
@@ -22,11 +23,16 @@ const (
 	AuthRootSession
 )
 
-// AuthEvent is one parsed authentication event.
+// AuthEvent is one parsed authentication event. Time is the zero value when
+// the line carried no recognizable timestamp. TimeYearless marks classic
+// syslog stamps ("Jan 14 02:11:23"), which have no year and are only
+// comparable with other year-less stamps.
 type AuthEvent struct {
-	Kind AuthKind
-	User string
-	IP   string
+	Kind         AuthKind
+	User         string
+	IP           string
+	Time         time.Time
+	TimeYearless bool
 }
 
 var (
@@ -39,8 +45,17 @@ var (
 )
 
 // ParseAuthLine recognizes sshd/sudo lines from auth.log, secure and
-// journalctl short output; unknown lines yield ok=false.
+// journalctl short output; unknown lines yield ok=false. A leading timestamp,
+// when recognized, is recorded on the event.
 func ParseAuthLine(line string) (AuthEvent, bool) {
+	e, ok := parseAuthMessage(line)
+	if ok {
+		e.Time, e.TimeYearless = parseAuthTime(line)
+	}
+	return e, ok
+}
+
+func parseAuthMessage(line string) (AuthEvent, bool) {
 	if m := reFailedPass.FindStringSubmatch(line); m != nil {
 		return AuthEvent{Kind: AuthFailedPassword, User: m[1], IP: m[2]}, true
 	}
@@ -63,14 +78,64 @@ func ParseAuthLine(line string) (AuthEvent, bool) {
 }
 
 // ParseAuthLog parses a whole syslog-style buffer, skipping garbage.
+// Year-less syslog stamps are assumed to be in log order: when the month goes
+// backwards (Dec -> Jan) the year is advanced so ordering stays correct
+// across a year boundary within one buffer.
 func ParseAuthLog(content string) []AuthEvent {
 	var out []AuthEvent
+	yearOffset := 0
+	prevMonth := time.Month(0)
 	for _, line := range strings.Split(content, "\n") {
-		if e, ok := ParseAuthLine(strings.TrimRight(line, "\r")); ok {
-			out = append(out, e)
+		e, ok := ParseAuthLine(strings.TrimRight(line, "\r"))
+		if !ok {
+			continue
 		}
+		if e.TimeYearless {
+			if e.Time.Month() < prevMonth {
+				yearOffset++
+			}
+			prevMonth = e.Time.Month()
+			e.Time = e.Time.AddDate(yearOffset, 0, 0)
+		}
+		out = append(out, e)
 	}
 	return out
+}
+
+// Absolute timestamp layouts seen at the start of auth lines: rsyslog
+// RFC 3339 (high-precision default on newer distributions), journalctl
+// -o short-iso, and macOS "log show --style syslog". Fractional seconds are
+// accepted by time.Parse without being named in the layout.
+var absoluteAuthLayouts = []string{
+	time.RFC3339Nano,
+	"2006-01-02T15:04:05-0700",
+	"2006-01-02 15:04:05-0700",
+}
+
+// parseAuthTime reads the timestamp that starts a log line. It returns the
+// zero time when none is recognized; yearless reports a classic syslog stamp.
+func parseAuthTime(line string) (t time.Time, yearless bool) {
+	fields := strings.Fields(line)
+	if len(fields) == 0 {
+		return time.Time{}, false
+	}
+	candidates := []string{fields[0]}
+	if len(fields) > 1 {
+		candidates = append(candidates, fields[0]+" "+fields[1])
+	}
+	for _, c := range candidates {
+		for _, layout := range absoluteAuthLayouts {
+			if ts, err := time.Parse(layout, c); err == nil {
+				return ts, false
+			}
+		}
+	}
+	if len(line) >= len(time.Stamp) {
+		if ts, err := time.Parse(time.Stamp, line[:len(time.Stamp)]); err == nil {
+			return ts, true
+		}
+	}
+	return time.Time{}, false
 }
 
 // ipStat aggregates failed activity per source address.
@@ -81,11 +146,26 @@ type ipStat struct {
 	Accept string // user of an accepted login from this IP, if any
 }
 
+// authStamp is an event time plus whether it came from a year-less stamp;
+// stamps are only ordered against stamps of the same kind.
+type authStamp struct {
+	at       time.Time
+	yearless bool
+}
+
+// acceptStamp is one timed accepted login.
+type acceptStamp struct {
+	user string
+	authStamp
+}
+
 // AuthSummary aggregates parsed events into reportable statistics.
 type AuthSummary struct {
 	failed       map[string]int
 	users        map[string]map[string]bool
 	accepted     map[string]string
+	failTimes    map[string][]authStamp   // timed failures per IP
+	acceptTimes  map[string][]acceptStamp // timed accepted logins per IP
 	sudoDenied   int
 	sudoAuthFail int
 	rootSessions int
@@ -94,9 +174,11 @@ type AuthSummary struct {
 // SummarizeAuth folds events into the summary structure.
 func SummarizeAuth(events []AuthEvent) *AuthSummary {
 	s := &AuthSummary{
-		failed:   map[string]int{},
-		users:    map[string]map[string]bool{},
-		accepted: map[string]string{},
+		failed:      map[string]int{},
+		users:       map[string]map[string]bool{},
+		accepted:    map[string]string{},
+		failTimes:   map[string][]authStamp{},
+		acceptTimes: map[string][]acceptStamp{},
 	}
 	for _, e := range events {
 		switch e.Kind {
@@ -109,12 +191,18 @@ func SummarizeAuth(events []AuthEvent) *AuthSummary {
 				s.users[e.IP] = map[string]bool{}
 			}
 			s.users[e.IP][e.User] = true
+			if !e.Time.IsZero() {
+				s.failTimes[e.IP] = append(s.failTimes[e.IP], authStamp{e.Time, e.TimeYearless})
+			}
 		case AuthAccepted:
 			if e.IP == "" || !validIP(e.IP) {
 				continue
 			}
 			if _, seen := s.accepted[e.IP]; !seen {
 				s.accepted[e.IP] = e.User
+			}
+			if !e.Time.IsZero() {
+				s.acceptTimes[e.IP] = append(s.acceptTimes[e.IP], acceptStamp{e.User, authStamp{e.Time, e.TimeYearless}})
 			}
 		case AuthSudoDenied:
 			s.sudoDenied++
@@ -156,19 +244,44 @@ func (s *AuthSummary) Suspects(highAt, medAt int) []ipStat {
 	return out
 }
 
-// SuccessAfterFailures lists IPs that failed then succeeded — the
-// possible-successful-brute-force signal.
+// SuccessAfterFailures lists IPs with an accepted login strictly later than
+// at least one failed attempt from the same IP — the
+// possible-successful-brute-force signal. Order is decided from event
+// timestamps only: events without a recognizable timestamp, or whose stamps
+// cannot be compared (year-less versus absolute), never establish the
+// sequence. Count is the number of timed failures before the reported
+// accepted login (the earliest qualifying one; across stamp kinds the first
+// in input order wins), and Accept is that login's user.
 func (s *AuthSummary) SuccessAfterFailures() []ipStat {
 	var out []ipStat
-	for ip, u := range s.accepted {
-		if s.failed[ip] > 0 {
-			st := ipStat{IP: ip, Count: s.failed[ip], Accept: u}
-			for uu := range s.users[ip] {
-				st.Users = append(st.Users, uu)
+	for ip, accepts := range s.acceptTimes {
+		fails := s.failTimes[ip]
+		var best *acceptStamp
+		bestCount := 0
+		for i := range accepts {
+			a := &accepts[i]
+			if best != nil && (a.yearless != best.yearless || !a.at.Before(best.at)) {
+				continue
 			}
-			sort.Strings(st.Users)
-			out = append(out, st)
+			n := 0
+			for _, f := range fails {
+				if f.yearless == a.yearless && f.at.Before(a.at) {
+					n++
+				}
+			}
+			if n > 0 {
+				best, bestCount = a, n
+			}
 		}
+		if best == nil {
+			continue
+		}
+		st := ipStat{IP: ip, Count: bestCount, Accept: best.user}
+		for uu := range s.users[ip] {
+			st.Users = append(st.Users, uu)
+		}
+		sort.Strings(st.Users)
+		out = append(out, st)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Count > out[j].Count })
 	return out

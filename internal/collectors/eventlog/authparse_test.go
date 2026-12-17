@@ -148,12 +148,12 @@ func TestFailedAuthenticationAloneDoesNotAffectVerdict(t *testing.T) {
 // Forensic auth findings may move the verdict, so each must name the log it
 // came from; otherwise Validate drops it and the collector turns partial.
 func TestAuthFindingsCarrySourceLogLocator(t *testing.T) {
-	s := &AuthSummary{
-		failed:     map[string]int{"198.51.100.9": 3},
-		users:      map[string]map[string]bool{"198.51.100.9": {"admin": true}},
-		accepted:   map[string]string{"198.51.100.9": "admin"},
-		sudoDenied: 1,
-	}
+	s := SummarizeAuth(ParseAuthLog(`Jan 14 02:11:25 srv sshd[1]: Failed password for admin from 198.51.100.9 port 1 ssh2
+Jan 14 02:11:26 srv sshd[1]: Failed password for admin from 198.51.100.9 port 2 ssh2
+Jan 14 02:11:27 srv sshd[1]: Failed password for admin from 198.51.100.9 port 3 ssh2
+Jan 14 02:15:44 srv sshd[2]: Accepted password for admin from 198.51.100.9 port 4 ssh2
+Jan 14 03:01:09 srv sudo:   alice : user NOT in sudoers ; TTY=pts/0`))
+	assertClassByTitlePrefix(t, BuildAuthFindings(s, "x"), "Successful login after failed attempts", core.EvidenceForensicTrace)
 	const source = "/var/log/auth.log; /var/log/secure"
 	findings := BuildAuthFindings(s, source)
 	if len(findings) == 0 {
@@ -171,5 +171,128 @@ func TestAuthFindingsCarrySourceLogLocator(t *testing.T) {
 		if f.EvidenceClass.AffectsThreatAssessment() && f.Validate() == nil {
 			t.Fatalf("%q validated without a source locator", f.Title)
 		}
+	}
+}
+
+func successAfterFailureFindings(t *testing.T, log string) []core.Finding {
+	t.Helper()
+	var out []core.Finding
+	for _, f := range BuildAuthFindings(SummarizeAuth(ParseAuthLog(log)), "/var/log/auth.log") {
+		if strings.HasPrefix(f.Title, "Successful login after failed attempts") {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// The trace claims "failed then authenticated", so the accepted login must be
+// observed strictly after a failure from the same IP, in event time.
+func TestSuccessAfterFailuresRequiresOrder(t *testing.T) {
+	cases := []struct {
+		name         string
+		log          string
+		wantFindings int
+		wantFailures int
+	}{
+		{
+			name: "failures then success",
+			log: `Jan 14 02:11:25 srv sshd[1]: Failed password for root from 198.51.100.9 port 1 ssh2
+Jan 14 02:11:26 srv sshd[1]: Failed password for root from 198.51.100.9 port 2 ssh2
+Jan 14 02:15:44 srv sshd[2]: Accepted password for deploy from 198.51.100.9 port 3 ssh2`,
+			wantFindings: 1, wantFailures: 2,
+		},
+		{
+			name: "success then failures",
+			log: `Jan 14 02:10:00 srv sshd[2]: Accepted password for deploy from 198.51.100.9 port 3 ssh2
+Jan 14 02:11:25 srv sshd[1]: Failed password for root from 198.51.100.9 port 1 ssh2
+Jan 14 02:11:26 srv sshd[1]: Failed password for root from 198.51.100.9 port 2 ssh2`,
+		},
+		{
+			name: "failure from another IP does not count",
+			log: `Jan 14 02:11:25 srv sshd[1]: Failed password for root from 203.0.113.7 port 1 ssh2
+Jan 14 02:15:44 srv sshd[2]: Accepted password for deploy from 198.51.100.9 port 3 ssh2`,
+		},
+		{
+			name: "same second is not after",
+			log: `Jan 14 02:11:25 srv sshd[1]: Failed password for root from 198.51.100.9 port 1 ssh2
+Jan 14 02:11:25 srv sshd[2]: Accepted password for deploy from 198.51.100.9 port 3 ssh2`,
+		},
+		{
+			name: "only failures before the success are counted",
+			log: `Jan 14 02:11:25 srv sshd[1]: Failed password for root from 198.51.100.9 port 1 ssh2
+Jan 14 02:15:44 srv sshd[2]: Accepted password for deploy from 198.51.100.9 port 3 ssh2
+Jan 14 02:20:00 srv sshd[1]: Failed password for root from 198.51.100.9 port 4 ssh2`,
+			wantFindings: 1, wantFailures: 1,
+		},
+		{
+			name: "year boundary in one buffer",
+			log: `Dec 31 23:59:58 srv sshd[1]: Failed password for root from 198.51.100.9 port 1 ssh2
+Jan  1 00:00:05 srv sshd[2]: Accepted password for deploy from 198.51.100.9 port 3 ssh2`,
+			wantFindings: 1, wantFailures: 1,
+		},
+		{
+			name: "rfc3339 stamps",
+			log: `2026-12-17T10:00:00.123456+03:00 srv sshd[1]: Failed password for root from 198.51.100.9 port 1 ssh2
+2026-12-17T10:00:09.000001+03:00 srv sshd[2]: Accepted publickey for deploy from 198.51.100.9 port 3 ssh2`,
+			wantFindings: 1, wantFailures: 1,
+		},
+		{
+			name: "macOS log show syslog stamps",
+			log: `2026-12-17 10:00:00.123456-0800  localhost sshd[1]: Failed password for root from 198.51.100.9 port 1 ssh2
+2026-12-17 10:00:09.000001-0800  localhost sshd[2]: Accepted password for deploy from 198.51.100.9 port 3 ssh2`,
+			wantFindings: 1, wantFailures: 1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := successAfterFailureFindings(t, tc.log)
+			if len(fs) != tc.wantFindings {
+				t.Fatalf("findings = %d, want %d: %+v", len(fs), tc.wantFindings, fs)
+			}
+			if tc.wantFindings == 0 {
+				return
+			}
+			f := fs[0]
+			if f.EvidenceClass != core.EvidenceForensicTrace || f.Risk != core.RiskMedium || f.Confidence != 65 {
+				t.Fatalf("class/risk/conf = %s/%s/%d", f.EvidenceClass, f.Risk, f.Confidence)
+			}
+			if got := f.Details["failures"]; got != tc.wantFailures {
+				t.Fatalf("failures = %v, want %d", got, tc.wantFailures)
+			}
+			if got := f.Details["accepted_user"]; got != "deploy" {
+				t.Fatalf("accepted_user = %v", got)
+			}
+		})
+	}
+}
+
+// Without a usable timestamp the sequence is not observed, so no forensic
+// trace may be produced; the failure counts still feed the ANOMALY finding.
+func TestSuccessAfterFailuresNeedsTimestamps(t *testing.T) {
+	cases := map[string]string{
+		"no timestamps": `sshd[1]: Failed password for root from 198.51.100.9 port 1 ssh2
+sshd[1]: Failed password for root from 198.51.100.9 port 2 ssh2
+sshd[2]: Accepted password for deploy from 198.51.100.9 port 3 ssh2`,
+		"unparseable timestamps": `Foo 99 99:99:99 srv sshd[1]: Failed password for root from 198.51.100.9 port 1 ssh2
+Foo 99 99:99:99 srv sshd[2]: Accepted password for deploy from 198.51.100.9 port 3 ssh2`,
+		"success timestamp missing": `Jan 14 02:11:25 srv sshd[1]: Failed password for root from 198.51.100.9 port 1 ssh2
+sshd[2]: Accepted password for deploy from 198.51.100.9 port 3 ssh2`,
+		"failure timestamp missing": `sshd[1]: Failed password for root from 198.51.100.9 port 1 ssh2
+Jan 14 02:15:44 srv sshd[2]: Accepted password for deploy from 198.51.100.9 port 3 ssh2`,
+		"year-less and absolute stamps are not compared": `Jan 14 02:11:25 srv sshd[1]: Failed password for root from 198.51.100.9 port 1 ssh2
+2026-01-14T02:15:44+00:00 srv sshd[2]: Accepted password for deploy from 198.51.100.9 port 3 ssh2`,
+	}
+	for name, log := range cases {
+		t.Run(name, func(t *testing.T) {
+			s := SummarizeAuth(ParseAuthLog(log))
+			for _, f := range BuildAuthFindings(s, "/var/log/auth.log") {
+				if f.EvidenceClass == core.EvidenceForensicTrace {
+					t.Fatalf("forensic trace without ordered timestamps: %q", f.Title)
+				}
+			}
+			if s.failed["198.51.100.9"] == 0 {
+				t.Fatal("failure no longer counted for the anomaly path")
+			}
+		})
 	}
 }
