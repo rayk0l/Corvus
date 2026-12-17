@@ -8,8 +8,11 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/rayk0l/corvus/internal/core"
 )
@@ -108,6 +111,74 @@ func TestFullFileScanProgressCountsCompletedFiles(t *testing.T) {
 	}
 	if len(progress) < 3 || progress[0].Phase != "discovery" || progress[len(progress)-1].Phase != "analysis" || progress[len(progress)-1].Completed != 1 || progress[len(progress)-1].Total != 1 {
 		t.Fatalf("progress=%+v", progress)
+	}
+}
+
+// A panic while analysing one file must not end the scan: the worker
+// recovers, the remaining files are still analysed, and the collector reports
+// partial coverage rather than a clean result. The panic is injected while
+// st.mu is held to prove recovery does not leave the mutex locked.
+func TestFileAnalysisPanicIsRecoveredAsPartialCoverage(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"crafted.ps1", "ordinary-1.ps1", "ordinary-2.ps1", "ordinary-3.ps1"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("Write-Output '"+name+"'"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	original := analyzeFile
+	t.Cleanup(func() { analyzeFile = original })
+	var analysed atomic.Int64
+	analyzeFile = func(st *scanState, path, ext string) {
+		if filepath.Base(path) == "crafted.ps1" {
+			st.updateMetrics(func(*core.FileScanMetrics) { panic("injected parser failure") })
+		}
+		analysed.Add(1)
+		original(st, path, ext)
+	}
+
+	cfg := &core.Config{FullDisk: true, FileRoots: []string{root}}
+	done := make(chan core.Result, 1)
+	go func() { done <- core.Run(context.Background(), New(), cfg) }()
+	var result core.Result
+	select {
+	case result = <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("file scan did not finish after a recovered panic (mutex left locked?)")
+	}
+
+	if result.Status != core.StatusPartial || !errors.Is(result.Err, core.ErrPartialCoverage) || result.AssessmentCoverageSufficient {
+		t.Fatalf("status=%s err=%v sufficient=%t", result.Status, result.Err, result.AssessmentCoverageSufficient)
+	}
+	if !strings.Contains(result.Error, "analysis_panics=1") {
+		t.Fatalf("coverage error does not name the panic: %q", result.Error)
+	}
+	m := result.Metrics.FileScan
+	if got := analysed.Load(); got != 3 {
+		t.Fatalf("files analysed after the panic=%d want 3", got)
+	}
+	if m.FileSkipReasons["analysis_panic"] != 1 || len(m.AnalysisPanicPaths) != 1 ||
+		filepath.Base(m.AnalysisPanicPaths[0]) != "crafted.ps1" {
+		t.Fatalf("panic not recorded per file: reasons=%v paths=%v", m.FileSkipReasons, m.AnalysisPanicPaths)
+	}
+	if m.FilesAnalysisCompleted != 4 || !m.AnalysisCompleted {
+		t.Fatalf("worker pool did not drain the queue: completed=%d analysis_completed=%t", m.FilesAnalysisCompleted, m.AnalysisCompleted)
+	}
+}
+
+func TestAnalysisPanicPathsAreBounded(t *testing.T) {
+	original := analyzeFile
+	t.Cleanup(func() { analyzeFile = original })
+	analyzeFile = func(*scanState, string, string) { panic("injected") }
+	metrics := &core.FileScanMetrics{}
+	st := &scanState{metrics: metrics}
+	for i := 0; i < maxAnalysisPanicPaths+5; i++ {
+		st.scanFileRecovering(filepath.Join("dir", "f"+strconv.Itoa(i)+".exe"), ".exe")
+	}
+	if metrics.FileSkipReasons["analysis_panic"] != maxAnalysisPanicPaths+5 || len(metrics.AnalysisPanicPaths) != maxAnalysisPanicPaths {
+		t.Fatalf("reasons=%v paths=%d", metrics.FileSkipReasons, len(metrics.AnalysisPanicPaths))
+	}
+	if !hasCoverageLimitingFileScanFailure(metrics) {
+		t.Fatal("analysis panic must limit coverage")
 	}
 }
 

@@ -66,6 +66,7 @@ func (s *Scanner) Heavy() bool { return true }
 
 func (st *scanState) addFinding(f core.Finding) {
 	st.mu.Lock()
+	defer st.mu.Unlock()
 	if hash, _ := f.Details["sha256"].(string); hash != "" {
 		if paths := st.hashPaths[hash]; len(paths) > 0 {
 			f.Details["paths"] = append([]string{}, paths...)
@@ -73,7 +74,6 @@ func (st *scanState) addFinding(f core.Finding) {
 		st.hashFindings[hash] = append(st.hashFindings[hash], len(st.findings))
 	}
 	st.findings = append(st.findings, f)
-	st.mu.Unlock()
 }
 
 func (st *scanState) tryClaimTitle(title string) bool {
@@ -166,8 +166,8 @@ func (st *scanState) updateMetrics(update func(*core.FileScanMetrics)) {
 		return
 	}
 	st.mu.Lock()
+	defer st.mu.Unlock()
 	update(st.metrics)
-	st.mu.Unlock()
 }
 
 func (st *scanState) skipFile(reason string) {
@@ -436,7 +436,7 @@ func (s *Scanner) ScanWithMetrics(ctx context.Context, cfg *core.Config) ([]core
 					if !ok {
 						return
 					}
-					st.scanFile(p, strings.ToLower(filepath.Ext(p)))
+					st.scanFileRecovering(p, strings.ToLower(filepath.Ext(p)))
 					n := int(completed.Add(1))
 					st.updateMetrics(func(m *core.FileScanMetrics) { m.FilesAnalysisCompleted++ })
 					if cfg.FileProgress != nil && (n == len(paths) || n%100 == 0) {
@@ -474,10 +474,10 @@ func (s *Scanner) ScanWithMetrics(ctx context.Context, cfg *core.Config) ([]core
 	}
 	if hasCoverageLimitingFileScanFailure(metrics) {
 		coverageIssues = append(coverageIssues, fmt.Sprintf(
-			"file analysis incomplete: directory_read_errors=%d oversized_candidates=%d hash_open_errors=%d hash_read_errors=%d signature_errors=%d yara_stat_errors=%d",
+			"file analysis incomplete: directory_read_errors=%d oversized_candidates=%d hash_open_errors=%d hash_read_errors=%d signature_errors=%d yara_stat_errors=%d analysis_panics=%d",
 			metrics.DirectorySkipReasons["read_error"], metrics.FileSkipReasons["over_hash_limit"],
 			metrics.FileSkipReasons["hash_open_error"], metrics.FileSkipReasons["hash_read_error"], metrics.FileSkipReasons["signature_read_error"]+metrics.FileSkipReasons["signature_stat_error"],
-			metrics.FileSkipReasons["yara_stat_error"]))
+			metrics.FileSkipReasons["yara_stat_error"], metrics.FileSkipReasons["analysis_panic"]))
 	}
 	if len(coverageIssues) > 0 {
 		return st.findings, collectorMetrics, core.NewPartialCoverageError(false, "%s", strings.Join(coverageIssues, "; "))
@@ -493,7 +493,7 @@ func hasCoverageLimitingFileScanFailure(metrics *core.FileScanMetrics) bool {
 		return true
 	}
 	for _, reason := range []string{
-		"metadata_error", "over_hash_limit", "hash_open_error", "hash_read_error", "hash_changed_or_over_limit", "signature_read_error", "signature_changed_or_over_limit", "signature_stat_error", "yara_stat_error",
+		"metadata_error", "over_hash_limit", "hash_open_error", "hash_read_error", "hash_changed_or_over_limit", "signature_read_error", "signature_changed_or_over_limit", "signature_stat_error", "yara_stat_error", "analysis_panic",
 	} {
 		if metrics.FileSkipReasons[reason] > 0 {
 			return true
@@ -680,6 +680,44 @@ func hasNativeExecutableMagic(path string) bool {
 	return false
 }
 
+// maxAnalysisPanicPaths bounds AnalysisPanicPaths in the report.
+const maxAnalysisPanicPaths = 10
+
+// analyzeFile is the per-file analysis step run by workers. It is a variable
+// only so tests can inject a panic; production code never reassigns it.
+var analyzeFile = (*scanState).scanFile
+
+// scanFileRecovering runs one file's analysis in a worker goroutine and turns
+// a panic into a per-file analysis failure. core.Run recovers panics only on
+// the collector's own goroutine, so without this a crafted file that trips a
+// parser bug would terminate the whole scan. The failure is counted as a
+// coverage-limiting skip reason so the collector reports partial coverage
+// instead of a clean negative.
+func (st *scanState) scanFileRecovering(path, ext string) {
+	defer func() {
+		failure := recover()
+		if failure == nil {
+			return
+		}
+		st.updateMetrics(func(m *core.FileScanMetrics) {
+			if m.FileSkipReasons == nil {
+				m.FileSkipReasons = map[string]int{}
+			}
+			m.FilesSkipped++
+			m.FileSkipReasons["analysis_panic"]++
+			if len(m.AnalysisPanicPaths) < maxAnalysisPanicPaths {
+				m.AnalysisPanicPaths = append(m.AnalysisPanicPaths, path)
+			}
+		})
+		message := fmt.Sprint(failure)
+		if len(message) > 200 {
+			message = message[:200] + "..."
+		}
+		fmt.Printf("  [!] file analysis panicked and was skipped: %s: %s\n", path, message)
+	}()
+	analyzeFile(st, path, ext)
+}
+
 func (st *scanState) scanFile(path, ext string) {
 	st.mu.Lock()
 	st.filesScanned++
@@ -687,7 +725,7 @@ func (st *scanState) scanFile(path, ext string) {
 	if st.metrics != nil {
 		st.metrics.FilesAnalysisAttempted++
 	}
-	st.mu.Unlock()
+	st.mu.Unlock() // nothing above can panic
 
 	// ---- Layer 1: hash IOC (+ dedup anchor) ----
 	var sumHex string
@@ -714,18 +752,21 @@ func (st *scanState) scanFile(path, ext string) {
 	}
 	if err == nil {
 		sumHex = hex.EncodeToString(sum[:])
-		st.mu.Lock()
-		dup := seenHashes[sumHex]
-		st.hashPaths[sumHex] = append(st.hashPaths[sumHex], path)
-		if !dup {
-			seenHashes[sumHex] = true
-		} else {
-			paths := append([]string{}, st.hashPaths[sumHex]...)
-			for _, idx := range st.hashFindings[sumHex] {
-				st.findings[idx].Details["paths"] = paths
+		dup := func() bool {
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			dup := seenHashes[sumHex]
+			st.hashPaths[sumHex] = append(st.hashPaths[sumHex], path)
+			if !dup {
+				seenHashes[sumHex] = true
+			} else {
+				paths := append([]string{}, st.hashPaths[sumHex]...)
+				for _, idx := range st.hashFindings[sumHex] {
+					st.findings[idx].Details["paths"] = paths
+				}
 			}
-		}
-		st.mu.Unlock()
+			return dup
+		}()
 		if dup {
 			st.skipFile("duplicate_hash")
 			return // identical binary already processed

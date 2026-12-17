@@ -61,6 +61,11 @@ type FileScanMetrics struct {
 	DirectorySkipReasons map[string]int `json:"directory_skip_reasons"`
 	DirectoryReadErrors  map[string]int `json:"directory_read_errors,omitempty"`
 
+	// AnalysisPanicPaths names files whose analysis panicked and was
+	// recovered; the count is FileSkipReasons["analysis_panic"]. The list is
+	// bounded, so it can be shorter than the count.
+	AnalysisPanicPaths []string `json:"analysis_panic_paths,omitempty"`
+
 	ContentLoadSeconds         float64 `json:"content_load_seconds"`
 	DiscoverySeconds           float64 `json:"discovery_seconds"`
 	AnalysisSeconds            float64 `json:"analysis_seconds"`
