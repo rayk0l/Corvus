@@ -13,13 +13,13 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
 	"unicode/utf16"
 
+	"github.com/rayk0l/corvus/internal/collectorutil"
 	"github.com/rayk0l/corvus/internal/core"
 	"github.com/rayk0l/corvus/internal/pathguard"
 	"github.com/rayk0l/corvus/internal/wintrust"
@@ -232,7 +232,7 @@ func queryTaskDefinition(ctx context.Context, path string) ([]byte, error) {
 	taskName := `\` + strings.ReplaceAll(rel, string(filepath.Separator), `\`)
 	queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(queryCtx, filepath.Join(defaultSystemRoot(), "System32", "schtasks.exe"),
+	cmd := collectorutil.SystemCommand(queryCtx, "schtasks.exe",
 		"/Query", "/TN", taskName, "/XML")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

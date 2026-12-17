@@ -9,11 +9,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"os/exec"
 	"strings"
 
 	"golang.org/x/sys/windows/registry"
 
+	"github.com/rayk0l/corvus/internal/collectorutil"
 	"github.com/rayk0l/corvus/internal/core"
 )
 
@@ -33,7 +33,7 @@ func (s *Scanner) Heavy() bool  { return false }
 
 // ps runs a read-only PowerShell snippet, returning stdout lossily decoded.
 func ps(ctx context.Context, script string) string {
-	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-Command", script)
+	cmd := collectorutil.SystemCommand(ctx, `WindowsPowerShell\v1.0\powershell.exe`, "-NoProfile", "-Command", script)
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
 	_ = cmd.Run()

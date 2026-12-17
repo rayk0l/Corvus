@@ -10,10 +10,10 @@ import (
 	"encoding/csv"
 	"fmt"
 	"io"
-	"os/exec"
 	"regexp"
 	"strings"
 
+	"github.com/rayk0l/corvus/internal/collectorutil"
 	"github.com/rayk0l/corvus/internal/core"
 	"github.com/rayk0l/corvus/internal/pathguard"
 	"github.com/rayk0l/corvus/internal/wintrust"
@@ -81,7 +81,7 @@ type svcRow struct {
 // listServices parses `sc query type= service state= all` output via WMIC
 // replacement PowerShell for structured fields.
 var queryWindowsServices = func(ctx context.Context) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-Command",
+	cmd := collectorutil.SystemCommand(ctx, `WindowsPowerShell\v1.0\powershell.exe`, "-NoProfile", "-Command",
 		`Get-CimInstance Win32_Service | Select-Object Name,DisplayName,PathName,StartMode,State | ConvertTo-Csv -NoTypeInformation`)
 	return cmd.Output()
 }

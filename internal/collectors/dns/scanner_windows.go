@@ -8,7 +8,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"os/exec"
 	"regexp"
 	"strings"
 
@@ -183,7 +182,7 @@ func classifyDNSName(name string, badDomains map[string]bool) *core.Finding {
 }
 
 func (s *Scanner) Scan(ctx context.Context, cfg *core.Config) ([]core.Finding, error) {
-	out, err := exec.CommandContext(ctx, "ipconfig", "/displaydns").Output()
+	out, err := collectorutil.SystemCommand(ctx, "ipconfig.exe", "/displaydns").Output()
 	if err != nil {
 		return nil, fmt.Errorf("read DNS cache: %w", err)
 	}

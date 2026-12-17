@@ -235,7 +235,7 @@ func scanProfileRegistry(profile core.UserProfile, out *[]core.Finding) error {
 
 // scanWiFi lists saved Wi-Fi profiles (keys NOT dumped).
 func scanWiFi(ctx context.Context, out *[]core.Finding) {
-	outBytes, err := execOut(ctx, "netsh", "wlan", "show", "profiles")
+	outBytes, err := execOut(ctx, "netsh.exe", "wlan", "show", "profiles")
 	if err != nil {
 		return
 	}

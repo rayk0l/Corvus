@@ -14,11 +14,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os/exec"
 	"strings"
 	"time"
 	"unicode/utf16"
 	"unicode/utf8"
+
+	"github.com/rayk0l/corvus/internal/collectorutil"
 )
 
 type evt struct {
@@ -56,7 +57,7 @@ func queryEvents(ctx context.Context, logName string, ids []int, max int) ([]evt
 	}
 	queryCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(queryCtx, "wevtutil", cmdArgs...)
+	cmd := collectorutil.SystemCommand(queryCtx, "wevtutil.exe", cmdArgs...)
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -166,7 +167,7 @@ func dataOr(e evt, keys ...string) string {
 
 // runWevtutil runs a raw wevtutil command (log config checks).
 func runWevtutil(ctx context.Context, args ...string) string {
-	out, err := exec.CommandContext(ctx, "wevtutil", args...).Output()
+	out, err := collectorutil.SystemCommand(ctx, "wevtutil.exe", args...).Output()
 	if err != nil {
 		return ""
 	}
@@ -178,7 +179,7 @@ func runWevtutil(ctx context.Context, args ...string) string {
 func listEventChannels(ctx context.Context) (string, error) {
 	queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(queryCtx, "wevtutil", "el").Output()
+	out, err := collectorutil.SystemCommand(queryCtx, "wevtutil.exe", "el").Output()
 	if queryCtx.Err() != nil {
 		return "", queryCtx.Err()
 	}
