@@ -88,6 +88,9 @@ engineering evidence out of Git as described in
 
 The reproducible clean-host measurement workflow is documented in
 [Clean-host baseline protocol](docs/validation/clean-host-baseline.md).
+`cmd/baseline` is pinned to that protocol (schema 3.1, commit `1a037e6`) and
+deliberately rejects current schema 3.4 reports; measuring the current build
+needs a new protocol version, not a relaxed check.
 
 ## Content packs
 
@@ -104,33 +107,37 @@ listed certificates lose their trusted-signature benefits during scans.
 The marks below describe implemented collector paths, not validated platform
 support. The pilot validation gate currently applies only to Windows x64.
 
-| Collector | Win | Nix | Finds |
-|---|---|---|---|
-| file_scanner | ✓ | ✓ | hash IOCs, string sigs, PE entropy/packer/RWX, installer awareness |
-| network | ✓ | ✓ | threat-intelligence/Tor peer matches, dual-use process peers, user-location process peers |
-| ports | ✓ | ✓ | TCP listeners, bind scope, owning process |
-| process | ✓ | ✓ | observed LOLBin command-line patterns |
-| persistence | ✓ | ✓ | Run keys / cron+systemd / LaunchAgents |
-| schedtask | ✓ | – | hidden/elevated LOLBin tasks (XML) |
-| hosts | ✓ | ✓ | DNS hijack entries |
-| dns | ✓ | – | cache IOCs, DGA/tunneling heuristics |
-| eventlog | ✓ | – | brute force, log clearing, new services, PS blocks |
-| usb | ✓ | ✓ | BadUSB hardware table; storage history (Win), live devices via sysfs/ioreg (Linux/macOS) |
-| attack_vector | ✓ | ✓ | weaponised .lnk, ISO/VHD, CHM context, XLL |
-| browser | ✓ | ✓ | risky-permission / sideloaded extensions |
-| credential | ✓ | – | key/cloud files, Wi-Fi+VNC+PuTTY presence-only |
-| service | ✓ | – | suspicious ImagePath, user-writable services |
-| secconfig | ✓ | – | firewall/UAC/RDP/SMBv1/BitLocker/LSASS/VSS… |
-| certstore | ✓ | ✓ | rogue/self-signed CAs (Win); expired + weak-algorithm PEM bundle audit (Linux/macOS) |
-| vuln | deferred | deferred | version-aware matching is outside the pilot |
-| prefetch | ✓ | – | Prefetch filename references; file time is not verified execution time |
-| amcache | ✓ | – | UserAssist ROT13, BAM/DAM, MUICache |
-| memscan | ✓ | – | RWX regions, JIT allowlist, trusted downgrade |
+| Collector | Win | Linux | macOS | Finds |
+|---|---|---|---|---|
+| file_scanner | ✓ | ✓ | ✓ | hash IOCs, string sigs, PE entropy/packer/RWX, installer awareness; YARA on Windows only |
+| network | ✓ | ✓ | ✓ | threat-intelligence/Tor peer matches, dual-use process peers, user-location process peers |
+| ports | ✓ | ✓ | ✓ | TCP listeners, bind scope, owning process |
+| process | ✓ | ✓ | ✓ | observed LOLBin command-line patterns |
+| persistence | ✓ | ✓ | ✓ | Run keys / cron+systemd / LaunchAgents |
+| schedtask | ✓ | – | – | hidden/elevated LOLBin tasks (XML) |
+| hosts | ✓ | ✓ | ✓ | DNS hijack entries |
+| dns | ✓ | – | – | cache IOCs, DGA/tunneling heuristics |
+| eventlog | ✓ | ✓ | ✓ | Win: failed logons, account/group changes, log clearing, service installs, 4688/4104 syntax; Linux: auth.log/secure or journal; macOS: sshd unified log (best-effort, 3 days) |
+| pshistory | ✓ | ✓ | ✓ | PSReadLine history text patterns (Linux/macOS: PowerShell 7 history) |
+| usb | ✓ | ✓ | ✓ | BadUSB hardware table; storage history (Win), live devices via sysfs/ioreg (Linux/macOS) |
+| attack_vector | ✓ | ✓ | ✓ | weaponised .lnk, ISO/VHD, CHM context, XLL |
+| browser | ✓ | ✓ | ✓ | risky-permission / sideloaded extensions |
+| credential | ✓ | ✓ | ✓ | key/cloud files, Wi-Fi+VNC+PuTTY presence-only (Win); key/cloud file presence (Linux/macOS) |
+| service | ✓ | ✓ | ✓ | suspicious ImagePath, user-writable services (Win); systemd units (Linux); launchd jobs (macOS) |
+| secconfig | ✓ | ✓ | ✓ | firewall/UAC/RDP/SMBv1/BitLocker/LSASS/VSS… (Win); OpenSSH config + SELinux/AppArmor (Linux); SIP/FileVault/Gatekeeper (macOS) |
+| certstore | ✓ | ✓ | ✓ | rogue/self-signed CAs (Win); expired + weak-algorithm PEM bundle audit (Linux/macOS) |
+| vuln | deferred | deferred | – | version-aware matching is outside the pilot |
+| prefetch | ✓ | – | – | Prefetch filename references; file time is not verified execution time |
+| amcache | ✓ | – | – | UserAssist ROT13, BAM/DAM, MUICache |
+| memscan | ✓ | ✓ | – | RWX regions, JIT allowlist, trusted downgrade (Win); anonymous RWX in /proc maps (Linux) |
 
-The **correlation engine** is currently limited to constrained, factual
-host-level observations. Process-instance linkage and evidence-dependence
-primitives are available, but entity-linked attack stories remain suspended
-until individual rules satisfy their evidence and relationship gates.
+Platform marks follow `core.ModuleSupported`; a collector marked `–` reports
+`unsupported` on that platform rather than a clean result.
+
+The **correlation engine** currently has no active rules. Process-instance
+linkage and evidence-dependence primitives are available, but entity-linked
+attack stories remain suspended until individual rules satisfy their evidence
+and relationship gates.
 
 ## False-positive philosophy
 
@@ -141,7 +148,17 @@ until individual rules satisfy their evidence and relationship gates.
 - Collector-specific deduplication preserves distinct process instances and raw
   observations; confidence 0-100 per finding.
 - Existence-only credential checks — secret values are NEVER read.
-- Read-only scan: Corvus never modifies system state.
+- Read-only scan: collectors never change configuration or delete data. The scan itself still leaves normal OS traces (process-creation events, Prefetch, file access times, the report file).
+- Local-only file access on Windows: paths read from the endpoint (task
+  commands, service binaries, ProfileImagePath, NTUSER.DAT, startup entries,
+  signature targets) pass a path guard before any filesystem call. UNC and
+  WebDAV paths (`\\host\share`, `\\?\UNC\...`, `\\host@SSL\...`), device
+  paths, mapped network drives and reparse points whose target is remote or
+  unreadable are not opened; findings record `network path, not accessed`
+  (or the matching reason) and leave the signature unverified. The check runs
+  immediately before the open but cannot make it atomic, so an attacker able
+  to swap a local path for a remote reparse point in that window is a
+  residual risk; isolate the endpoint from untrusted networks where possible.
 
 ## Intel sources & roadmap
 
@@ -160,3 +177,11 @@ until individual rules satisfy their evidence and relationship gates.
 
 Unix binaries: `chmod +x corvus` after extracting (zip does not preserve
 the exec bit), run from the folder containing sigpack/.
+
+## License
+
+The repository currently carries an MIT `LICENSE`. The licensing direction is
+under review, and third-party detection content under
+`sigpack/tp/yara/community/` keeps its own licences (Elastic License v2,
+DRL 1.1, CC BY-NC 4.0 and others) and is excluded from releases. See the
+[licensing decision record](docs/product/licensing-decision.md).

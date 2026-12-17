@@ -67,6 +67,6 @@ Do not claim Corvus always identifies initial access or reconstructs the entire 
 
 ## Source direction
 
-Corvus is proprietary/closed source. Public-facing material may explain behavior, trust boundaries, validation methodology, supported evidence sources, and synthetic/sample outputs without publishing proprietary implementation or curated private content.
+The intended direction is proprietary/closed source, but the licensing decision is pending: the repository currently carries an MIT `LICENSE` (see [Licensing decision record](licensing-decision.md)). Until it is resolved, public-facing material may explain behavior, trust boundaries, validation methodology, supported evidence sources, and synthetic/sample outputs without publishing proprietary implementation or curated private content.
 
 Pricing, sales channels, editions, subscriptions, license tiers, and go-to-market strategy are intentionally outside this engineering doctrine unless the owner explicitly asks for them.
